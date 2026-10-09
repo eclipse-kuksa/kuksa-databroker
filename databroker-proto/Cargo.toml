@@ -27,3 +27,6 @@ prost-types = { workspace = true }
 [build-dependencies]
 tonic-prost-build = { workspace = true, features = ["transport"] }
 protobuf-src = "2"
+
+[features]
+yoriito-viss = []
