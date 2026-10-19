@@ -87,6 +87,7 @@ jemalloc = ["dep:jemallocator"]
 viss = ["dep:axum", "dep:chrono"]
 libtest = []
 otel = ["dep:chrono", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+yoriito-viss = ["dep:chrono", "databroker-proto/yoriito-viss"]
 
 [build-dependencies]
 anyhow = "1.0"
