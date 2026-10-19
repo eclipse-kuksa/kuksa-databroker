@@ -409,6 +409,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
     }
 
+    #[cfg(feature = "yoriito-viss")]
+    {
+        parser = parser.arg(
+            Arg::new("enable-yoriito-viss")
+                .display_order(30)
+                .long("enable-yoriito-viss")
+                .help("Enable Yoriito VISS service")
+                .action(ArgAction::SetTrue),
+        );
+    }
+
     let args = parser.get_matches();
 
     let cores = available_parallelism().unwrap().get();
@@ -573,7 +584,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        #[cfg(not(feature = "yoriito-viss"))]
         let apis = vec![grpc::server::Api::KuksaValV1, grpc::server::Api::KuksaValV2];
+
+        #[cfg(feature = "yoriito-viss")]
+        let apis = if args.get_flag("enable-yoriito-viss") {
+            vec![
+                grpc::server::Api::KuksaValV1,
+                grpc::server::Api::KuksaValV2,
+                grpc::server::Api::YoriitoVissV1,
+            ]
+        } else {
+            vec![grpc::server::Api::KuksaValV1, grpc::server::Api::KuksaValV2]
+        };
 
         let unix_socket_path = args.get_one::<String>("unix-socket").cloned().or_else(|| {
             // If the --unix-socket PATH is not explicitly set, check whether it
