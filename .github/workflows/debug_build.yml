@@ -69,6 +69,9 @@ jobs:
       - name: cargo clippy (feature viss)
         working-directory: ${{github.workspace}}
         run: cargo clippy --features viss --all-targets -- -W warnings -D warnings
+      - name: cargo clippy (feature yoriito-viss)
+        working-directory: ${{github.workspace}}
+        run: cargo clippy --features yoriito-viss --all-targets -- -W warnings -D warnings
 
 
   kuksa-lib:
