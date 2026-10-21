@@ -1604,6 +1604,19 @@ impl AuthorizedAccess<'_, '_> {
         buffer_size: Option<usize>,
         interval_ms: Option<u32>,
     ) -> Result<impl Stream<Item = Option<EntryUpdates>>, SubscriptionError> {
+        self.subscribe_with_id(valid_entries, buffer_size, interval_ms)
+            .await
+            .map(|(_, stream)| stream)
+    }
+
+    /// Same as [`Self::subscribe`], but also returns the subscription id which
+    /// can be passed to [`Self::unsubscribe`] to end the subscription.
+    pub async fn subscribe_with_id(
+        &self,
+        valid_entries: HashMap<i32, HashSet<Field>>,
+        buffer_size: Option<usize>,
+        interval_ms: Option<u32>,
+    ) -> Result<(Uuid, impl Stream<Item = Option<EntryUpdates>>), SubscriptionError> {
         if valid_entries.is_empty() {
             return Err(SubscriptionError::InvalidInput);
         }
@@ -1676,7 +1689,44 @@ impl AuthorizedAccess<'_, '_> {
                 None
             }
         });
-        Ok(stream)
+        Ok((uuid_subscription, stream))
+    }
+
+    /// Ends the change subscription with the given id, closing its stream.
+    ///
+    /// Requires read permission on every subscribed entry. Returns `Ok(false)`
+    /// if no subscription with that id exists.
+    pub async fn unsubscribe(&self, subscription_id: Uuid) -> Result<bool, PermissionError> {
+        let removed = {
+            let db = self.broker.database.read().await;
+            let mut subscriptions = self.broker.subscriptions.write().await;
+            let Some(subscription) = subscriptions.change_subscriptions.get(&subscription_id)
+            else {
+                return Ok(false);
+            };
+            for id in subscription.entries.keys() {
+                if let Some(entry) = db.entries.get(id) {
+                    self.permissions.can_read(&entry.metadata.path)?;
+                }
+            }
+            // Dropping the subscription drops its sender, which ends the stream.
+            subscriptions
+                .change_subscriptions
+                .remove(&subscription_id)
+                .is_some()
+        };
+
+        if removed {
+            let update_filter = self
+                .broker
+                .filter_manager
+                .write()
+                .await
+                .remove_filter_by_subscription_uuid(vec![subscription_id]);
+            let providers = DataBroker::snapshot_signal_providers(&self.broker.subscriptions).await;
+            DataBroker::update_filter_to_providers(update_filter, providers).await;
+        }
+        Ok(removed)
     }
 
     pub async fn provide_actuation(
@@ -5780,5 +5830,95 @@ pub mod tests {
                 .value,
             DataValue::Int32(22)
         );
+    }
+
+    async fn add_unsubscribe_test_entry(broker: &AuthorizedAccess<'_, '_>) -> i32 {
+        broker
+            .add_entry(
+                "test.datapoint1".to_owned(),
+                DataType::Int32,
+                ChangeType::OnChange,
+                EntryType::Sensor,
+                "Test datapoint 1".to_owned(),
+                None, // min
+                None, // max
+                None,
+                None,
+            )
+            .await
+            .expect("Register datapoint should succeed")
+    }
+
+    #[tokio::test]
+    async fn test_unsubscribe_unknown_id_returns_false() {
+        let broker = DataBroker::default();
+        let broker = broker.authorized_access(&permissions::ALLOW_ALL);
+
+        assert!(!broker
+            .unsubscribe(Uuid::new_v4())
+            .await
+            .expect("unsubscribe should succeed"));
+    }
+
+    #[tokio::test]
+    async fn test_unsubscribe_closes_stream() {
+        let broker = DataBroker::default();
+        let broker = broker.authorized_access(&permissions::ALLOW_ALL);
+        let id = add_unsubscribe_test_entry(&broker).await;
+
+        let (subscription_id, stream) = broker
+            .subscribe_with_id(
+                HashMap::from([(id, HashSet::from([Field::Datapoint]))]),
+                None,
+                None,
+            )
+            .await
+            .expect("subscribe should succeed");
+        tokio::pin!(stream);
+
+        // Initial notification
+        assert!(matches!(stream.next().await, Some(Some(_))));
+
+        assert!(broker
+            .unsubscribe(subscription_id)
+            .await
+            .expect("unsubscribe should succeed"));
+        assert!(stream.next().await.is_none());
+
+        // Second unsubscribe finds nothing
+        assert!(!broker
+            .unsubscribe(subscription_id)
+            .await
+            .expect("unsubscribe should succeed"));
+    }
+
+    #[tokio::test]
+    async fn test_unsubscribe_denied_keeps_subscription() {
+        let broker = DataBroker::default();
+        let access = broker.authorized_access(&permissions::ALLOW_ALL);
+        let id = add_unsubscribe_test_entry(&access).await;
+
+        let (subscription_id, _stream) = access
+            .subscribe_with_id(
+                HashMap::from([(id, HashSet::from([Field::Datapoint]))]),
+                None,
+                None,
+            )
+            .await
+            .expect("subscribe should succeed");
+
+        assert!(matches!(
+            broker
+                .authorized_access(&permissions::ALLOW_NONE)
+                .unsubscribe(subscription_id)
+                .await,
+            Err(PermissionError::Denied)
+        ));
+        assert!(broker
+            .subscriptions
+            .read()
+            .await
+            .change_subscriptions
+            .contains_key(&subscription_id));
     }
 }
