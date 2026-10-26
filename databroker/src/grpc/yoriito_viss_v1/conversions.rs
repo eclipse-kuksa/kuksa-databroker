@@ -441,6 +441,61 @@ impl From<&broker::SubscriptionError> for proto::Error {
     }
 }
 
+impl From<&broker::ActuationError> for proto::Error {
+    fn from(actuation_error: &broker::ActuationError) -> Self {
+        use proto::ErrorCode as Code;
+        use proto::ErrorReason as Reason;
+
+        match actuation_error {
+            broker::ActuationError::NotFound => proto::Error {
+                number: Code::ErrorNotFound.into(),
+                reason: Reason::ReasonUnavailableData.into(),
+                description: Some("Not Found".into()),
+            },
+            broker::ActuationError::WrongType => proto::Error {
+                number: Code::ErrorBadRequest.into(),
+                reason: Reason::ReasonInvalidData.into(),
+                description: Some("Wrong Type".into()),
+            },
+            broker::ActuationError::OutOfBounds => proto::Error {
+                number: Code::ErrorBadRequest.into(),
+                reason: Reason::ReasonInvalidData.into(),
+                description: Some("Out of Bounds".into()),
+            },
+            broker::ActuationError::UnsupportedType => proto::Error {
+                number: Code::ErrorBadRequest.into(),
+                reason: Reason::ReasonInvalidData.into(),
+                description: Some("Unsupported Type".into()),
+            },
+            broker::ActuationError::PermissionDenied => proto::Error {
+                number: Code::ErrorForbidden.into(),
+                reason: Reason::ReasonForbiddenRequest.into(),
+                description: Some("Permission Denied".into()),
+            },
+            broker::ActuationError::PermissionExpired => proto::Error {
+                number: Code::ErrorUnauthorized.into(),
+                reason: Reason::ReasonInvalidToken.into(),
+                description: Some("Permission Expired".into()),
+            },
+            broker::ActuationError::ProviderNotAvailable => proto::Error {
+                number: Code::ErrorServiceUnavailable.into(),
+                reason: Reason::ReasonServiceUnavailable.into(),
+                description: Some("Provider Not Available".into()),
+            },
+            broker::ActuationError::ProviderAlreadyExists => proto::Error {
+                number: Code::ErrorInternalServerError.into(),
+                reason: Reason::ReasonInternalServerError.into(),
+                description: Some("Provider Already Exists".into()),
+            },
+            broker::ActuationError::TransmissionFailure => proto::Error {
+                number: Code::ErrorBadGateway.into(),
+                reason: Reason::ReasonBadGateway.into(),
+                description: Some("Transmission Failure".into()),
+            },
+        }
+    }
+}
+
 impl From<broker::DataType> for proto::DataType {
     fn from(from: broker::DataType) -> Self {
         match from {
