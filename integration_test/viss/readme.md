@@ -32,7 +32,7 @@ cd integration_test/viss/
 python -m venv .venv
 source .venv/bin/activate
 
-pip install pytest pytest-bdd allure-pytest-bdd requests websocket-client paho-mqtt tinydb
+pip install pytest pytest-bdd allure-pytest-bdd requests websocket-client paho-mqtt tinydb grpcio protobuf pytest-html
 ```
 
 ## Running the tests
@@ -93,7 +93,7 @@ Re-run tests:
 
 We use Allure Report to produce test results reports: https://allurereport.org/docs/pytest/
 
-- Install Allure Report, see https://allurereport.org/docs/v2/install-for-linux/
+- Install Allure Report, see https://allurereport.org/docs/v2/install-for-linux
 - Requires Java Runtime
 
 ```
@@ -119,4 +119,41 @@ allure serve allure-results
 Open browser (Note: port may have changed):
 ```
 http://127.0.0.1:37541
+```
+
+## Running Yoriito VISS v1 Tests
+
+To run the compliance tests for the Yoriito VISS v1 gRPC transport interface, follow these steps to ensure the Databroker and the mock provider are correctly aligned.
+
+### 1. Build and Run the Databroker with Yoriito Enabled
+
+Build the Databroker with the required `viss` and `yoriito` cargo features enabled:
+
+```bash
+cargo build --bin databroker --features "yoriito-viss viss" --release
+```
+
+Start the Databroker with the VSS release schema and enable the Yoriito VISS services. Ensure port 55555 is accessible for the gRPC consumer:
+
+```bash
+cargo run --bin databroker --features "yoriito-viss viss" -- \
+  --insecure \
+  --enable-viss \
+  --viss-port 8090 \
+  --enable-yoriito-viss \
+  --metadata data/vss-core/vss_release_6.0.json
+```
+
+### 2. Run the Test Suite
+
+Navigate to the VISS integration test directory, (activate your Python virtual environment if testing locally), and execute the tests using the correct Python path mappings so the generated protobuf modules are discovered:
+
+```bash
+cd integration_test/viss/
+
+# Execute all Yoriito-specific consumer test cases
+pytest tests/test_yoriito_v1_consumer.py -v
+
+# Execute all Yoriito-specific consumer test cases with html report
+pytest tests/test_yoriito_v1_consumer.py --html=report.html -v
 ```
