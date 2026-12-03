@@ -17,6 +17,7 @@ pub mod filter;
 pub mod glob;
 pub mod grpc;
 pub mod open_telemetry;
+pub mod path_selection;
 pub mod permissions;
 pub mod types;
 pub mod vss;
