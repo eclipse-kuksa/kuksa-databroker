@@ -269,7 +269,12 @@ impl DataBrokerWorld {
                 data_broker,
                 #[cfg(feature = "tls")]
                 CERTS.server_tls_config(),
-                &[grpc::server::Api::KuksaValV1, grpc::server::Api::KuksaValV2],
+                &[
+                    grpc::server::Api::KuksaValV1,
+                    grpc::server::Api::KuksaValV2,
+                    #[cfg(feature = "yoriito-viss")]
+                    grpc::server::Api::YoriitoVissV1,
+                ],
                 _authorization,
                 poll_fn(|cx| {
                     let mut state = owned_state
