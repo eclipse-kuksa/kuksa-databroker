@@ -25,6 +25,7 @@ use crate::{
         ReadError, RegisterSignalError, SignalProvider, SubscriptionError,
     },
     glob::Matcher,
+    grpc::check_path_length,
     permissions::Permissions,
     types::{DataValue, SignalId, TimeInterval},
 };
@@ -53,8 +54,6 @@ use tokio_stream::{
     Stream, StreamExt,
 };
 use tracing::{debug, warn};
-
-const MAX_REQUEST_PATH_LENGTH: usize = 1000;
 
 pub struct Provider {
     sender: mpsc::Sender<Result<OpenProviderStreamResponse, tonic::Status>>,
@@ -1329,11 +1328,9 @@ async fn get_signal(
     if let Some(signal) = signal_id.unwrap().signal {
         match signal {
             proto::signal_id::Signal::Path(path) => {
-                if path.len() > MAX_REQUEST_PATH_LENGTH {
-                    return Err(tonic::Status::invalid_argument(
-                        "The provided path is too long",
-                    ));
-                }
+                check_path_length(&path).map_err(|_| {
+                    tonic::Status::invalid_argument("The provided path is too long")
+                })?;
                 match broker.get_id_by_path(&path).await {
                     Some(id) => Ok(id),
                     None => Err(tonic::Status::not_found("Path not found")),
