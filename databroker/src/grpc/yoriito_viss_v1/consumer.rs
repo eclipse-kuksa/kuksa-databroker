@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::SystemTime;
 
-use crate::glob::Matcher;
+use crate::path_selection::{self, SelectionError};
 use crate::permissions::Permissions;
 use databroker_proto::yoriito::viss::v1::{
     self as proto,
@@ -84,11 +84,62 @@ fn check_path_length(path: &str) -> Result<(), proto::Error> {
     Ok(())
 }
 
+fn selection_error(error: SelectionError) -> proto::Error {
+    match error {
+        SelectionError::WildcardRoot => {
+            invalid_data("Wildcards are not allowed in the request path of a paths filter")
+        }
+        SelectionError::EmptyFilter => invalid_data("Paths filter must contain at least one path"),
+        SelectionError::InvalidPattern(_) => invalid_data("Invalid Pattern Argument"),
+        SelectionError::NotFound(path) => not_found(&path),
+    }
+}
+
+/// Entries matched by `root` and its optional paths filter (VISS 3.1 §7.1:
+/// filter paths are relative to the root, which is then not selected itself).
+async fn select_entries(
+    broker: &broker::AuthorizedAccess<'_, '_>,
+    root: String,
+    filter: Option<Vec<String>>,
+) -> Result<Vec<broker::Metadata>, proto::Error> {
+    check_path_length(&root)?;
+    let patterns = match filter {
+        Some(filter) => {
+            path_selection::relative_patterns(&root, filter).map_err(selection_error)?
+        }
+        None => vec![root],
+    };
+    for pattern in &patterns {
+        check_path_length(pattern)?;
+    }
+    path_selection::resolve(broker, &patterns)
+        .await
+        .map_err(selection_error)
+}
+
+/// Signals selected by a data request. Without a paths filter the root must
+/// name a single signal; with one, filter paths may be branches or wildcards.
+async fn select_signals(
+    broker: &broker::AuthorizedAccess<'_, '_>,
+    root: String,
+    filter: Option<Vec<String>>,
+) -> Result<Vec<broker::Metadata>, proto::Error> {
+    if filter.is_some() {
+        return select_entries(broker, root, filter).await;
+    }
+    check_path_length(&root)?;
+    let metadata = broker
+        .get_metadata_by_path(&root)
+        .await
+        .ok_or_else(|| not_found(&root))?;
+    Ok(vec![metadata])
+}
+
 async fn subscribe_entries(
     broker: &broker::AuthorizedAccess<'_, '_>,
     request: SubscribeCurrentRequest,
 ) -> Result<(uuid::Uuid, impl Stream<Item = Option<broker::EntryUpdates>>), proto::Error> {
-    let mut paths = vec![request.path];
+    let mut filtered_paths = None;
 
     // NOTE: the broker's `interval_ms` is a throttle on change notifications
     // (minimum time between emissions), not a periodic sampling/emission
@@ -106,29 +157,24 @@ async fn subscribe_entries(
 
     if let Some(filter) = request.filter {
         match filter.parameter_variant {
-            Some(PathsParameter(p)) => paths.extend(p.paths),
+            Some(PathsParameter(p)) => filtered_paths = Some(p.paths),
             Some(MiscParameter(m)) => apply_misc_filter(m)?,
             Some(ComboFilter(c)) => {
-                if let Some(p) = c.paths_parameter {
-                    paths.extend(p.paths);
-                }
                 if let Some(m) = c.misc_parameter {
                     apply_misc_filter(m)?;
                 }
+                filtered_paths = c.paths_parameter.map(|p| p.paths);
             }
             None => {}
         }
     }
 
-    let mut valid_requests: HashMap<i32, HashSet<broker::Field>> = HashMap::new();
-    for path in &paths {
-        check_path_length(path)?;
-        let id = broker
-            .get_id_by_path(path)
-            .await
-            .ok_or_else(|| not_found(path))?;
-        valid_requests.insert(id, HashSet::from([broker::Field::Datapoint]));
-    }
+    let valid_requests: HashMap<i32, HashSet<broker::Field>> =
+        select_signals(broker, request.path, filtered_paths)
+            .await?
+            .into_iter()
+            .map(|metadata| (metadata.id, HashSet::from([broker::Field::Datapoint])))
+            .collect();
 
     broker
         .subscribe_with_id(valid_requests, None, None)
@@ -140,36 +186,26 @@ async fn get_current_data(
     broker: &broker::AuthorizedAccess<'_, '_>,
     request: proto::consumer::GetCurrentRequest,
 ) -> Result<proto::DataPackagesCurrent, proto::Error> {
-    let mut paths = vec![request.path];
-    if let Some(filter) = request.filter {
-        match filter.parameter_variant {
-            Some(proto::get_filter::ParameterVariant::PathsParameter(paths_filter)) => {
-                paths.extend(paths_filter.paths);
-            }
-            Some(proto::get_filter::ParameterVariant::HistoryParameter(_)) => {
-                return Err(unsupported("History filter is not supported"));
-            }
-            None => {}
+    let filtered_paths = match request.filter.and_then(|filter| filter.parameter_variant) {
+        Some(proto::get_filter::ParameterVariant::PathsParameter(filter)) => Some(filter.paths),
+        Some(proto::get_filter::ParameterVariant::HistoryParameter(_)) => {
+            return Err(unsupported("History filter is not supported"));
         }
-    }
+        None => None,
+    };
+    let requested = select_signals(broker, request.path, filtered_paths).await?;
 
-    let mut requested = Vec::with_capacity(paths.len());
-    for path in paths {
-        check_path_length(&path)?;
-        let id = broker
-            .get_id_by_path(&path)
-            .await
-            .ok_or_else(|| not_found(&path))?;
-        requested.push((path, broker::SignalId::new(id)));
-    }
-
-    let signal_ids = requested.iter().map(|(_, signal_id)| *signal_id).collect();
+    let signal_ids = requested
+        .iter()
+        .map(|metadata| broker::SignalId::new(metadata.id))
+        .collect();
     let values = broker
         .get_values_broker(signal_ids)
         .await
         .map_err(|(error, _): (ReadError, _)| proto::Error::from(&error))?;
     let mut data = Vec::with_capacity(requested.len());
-    for (path, signal_id) in requested {
+    for metadata in requested {
+        let signal_id = broker::SignalId::new(metadata.id);
         // get_values_broker may omit signals not covered by a provider; do not silently drop requested paths.
         let datapoint = values.entries.get(&signal_id).ok_or_else(|| {
             viss_error(
@@ -181,16 +217,12 @@ async fn get_current_data(
                 ),
             )
         })?;
-        let data_type = broker
-            .get_metadata(signal_id.id())
-            .await
-            .map(|metadata| metadata.data_type);
         data.push(proto::DataPackageCurrent {
-            path,
             dp: vec![conversions::datapoint_to_proto(
                 datapoint.clone(),
-                data_type.as_ref(),
+                Some(&metadata.data_type),
             )],
+            path: metadata.path,
         });
     }
     Ok(proto::DataPackagesCurrent { data })
@@ -200,51 +232,16 @@ async fn inspect_metadata(
     broker: &broker::AuthorizedAccess<'_, '_>,
     request: proto::InspectRequest,
 ) -> Result<proto::MetadataEntries, proto::Error> {
-    let mut paths = vec![request.path];
-    if let Some(filter) = request.filter {
-        match filter.parameter_variant {
-            Some(proto::inspect_filter::ParameterVariant::PathsParameter(paths_filter)) => {
-                paths.extend(paths_filter.paths);
-            }
-            None => {}
-        }
-    }
-    let mut matchers = Vec::with_capacity(paths.len());
-    for path in &paths {
-        check_path_length(path)?;
-        let matcher = Matcher::new(path).map_err(|_| invalid_data("Invalid Pattern Argument"))?;
-        matchers.push(matcher);
-    }
-
-    // Tracks which requested paths matched at least one entry
-    let mut matched = vec![false; matchers.len()];
-    let mut metadata = proto::MetadataEntries {
-        entries: Vec::new(),
+    let filtered_paths = match request.filter.and_then(|filter| filter.parameter_variant) {
+        Some(proto::inspect_filter::ParameterVariant::PathsParameter(filter)) => Some(filter.paths),
+        None => None,
     };
-    broker
-        .for_each_entry(|entry| {
-            let entry_metadata = entry.metadata();
-            let mut include = false;
-            for (i, matcher) in matchers.iter().enumerate() {
-                if matcher.is_match(&entry_metadata.glob_path) {
-                    matched[i] = true;
-                    include = true;
-                }
-            }
-            if include {
-                metadata
-                    .entries
-                    .push(proto::MetadataEntry::from(entry_metadata));
-            }
-        })
-        .await;
-
-    for (path, found) in paths.iter().zip(matched) {
-        if !found {
-            return Err(not_found(path));
-        }
-    }
-    Ok(metadata)
+    let entries = select_entries(broker, request.path, filtered_paths)
+        .await?
+        .iter()
+        .map(proto::MetadataEntry::from)
+        .collect();
+    Ok(proto::MetadataEntries { entries })
 }
 
 async fn set_target_values(
@@ -820,12 +817,13 @@ mod tests {
         setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
         setup_int32_signal(&broker, "Vehicle.Rpm", 1200).await;
 
+        // Filter paths are relative to the request path (VISS 3.1 §7.1).
         let request = make_get_current_request(
-            "Vehicle.Speed",
+            "Vehicle",
             Some(proto::GetFilter {
                 parameter_variant: Some(proto::get_filter::ParameterVariant::PathsParameter(
                     proto::PathsFilter {
-                        paths: vec!["Vehicle.Rpm".to_owned()],
+                        paths: vec!["Speed".to_owned(), "Rpm".to_owned()],
                     },
                 )),
             }),
@@ -960,11 +958,11 @@ mod tests {
         setup_int32_signal(&broker, "Vehicle.Rpm", 1200).await;
 
         let request = make_inspect_request(
-            "Vehicle.Speed",
+            "Vehicle",
             Some(proto::InspectFilter {
                 parameter_variant: Some(proto::inspect_filter::ParameterVariant::PathsParameter(
                     proto::PathsFilter {
-                        paths: vec!["Vehicle.Rpm".to_owned()],
+                        paths: vec!["Speed".to_owned(), "Rpm".to_owned()],
                     },
                 )),
             }),
@@ -1068,11 +1066,11 @@ mod tests {
         setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
 
         let request = make_inspect_request(
-            "Vehicle.Speed",
+            "Vehicle",
             Some(proto::InspectFilter {
                 parameter_variant: Some(proto::inspect_filter::ParameterVariant::PathsParameter(
                     proto::PathsFilter {
-                        paths: vec!["Vehicle.Unknown".to_owned()],
+                        paths: vec!["Unknown".to_owned()],
                     },
                 )),
             }),
@@ -1098,7 +1096,7 @@ mod tests {
             Some(proto::InspectFilter {
                 parameter_variant: Some(proto::inspect_filter::ParameterVariant::PathsParameter(
                     proto::PathsFilter {
-                        paths: vec!["Vehicle.Speed".to_owned()],
+                        paths: vec!["*".to_owned(), "Speed".to_owned()],
                     },
                 )),
             }),
@@ -1114,6 +1112,144 @@ mod tests {
         };
 
         assert_eq!(metadata.entries.len(), 2);
+    }
+
+    fn paths_get_filter(paths: &[&str]) -> Option<proto::GetFilter> {
+        Some(proto::GetFilter {
+            parameter_variant: Some(proto::get_filter::ParameterVariant::PathsParameter(
+                proto::PathsFilter {
+                    paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+                },
+            )),
+        })
+    }
+
+    async fn get_current_paths(
+        broker: &DataBroker,
+        request_path: &str,
+        filter: &[&str],
+    ) -> Vec<String> {
+        let response = broker
+            .get_current(make_get_current_request(
+                request_path,
+                paths_get_filter(filter),
+            ))
+            .await
+            .expect("get_current should succeed")
+            .into_inner();
+        let Some(proto::consumer::get_current_response::Result::Data(data)) = response.result
+        else {
+            panic!("expected data response, got {:?}", response.result);
+        };
+        data.data.into_iter().map(|package| package.path).collect()
+    }
+
+    /// The request path is a root for the filter paths, not a selection itself.
+    #[tokio::test]
+    async fn get_current_filter_does_not_select_the_root() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+        setup_int32_signal(&broker, "Vehicle.Rpm", 1200).await;
+
+        assert_eq!(
+            get_current_paths(&broker, "Vehicle", &["Speed"]).await,
+            vec!["Vehicle.Speed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_current_filter_expands_branches_and_wildcards() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Cabin.Door.Row1.IsOpen", 1).await;
+        setup_int32_signal(&broker, "Vehicle.Cabin.Door.Row2.IsOpen", 2).await;
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        assert_eq!(
+            get_current_paths(&broker, "Vehicle", &["Cabin.Door"]).await,
+            vec![
+                "Vehicle.Cabin.Door.Row1.IsOpen",
+                "Vehicle.Cabin.Door.Row2.IsOpen"
+            ]
+        );
+        assert_eq!(
+            get_current_paths(&broker, "Vehicle.Cabin", &["Door.*.IsOpen"]).await,
+            vec![
+                "Vehicle.Cabin.Door.Row1.IsOpen",
+                "Vehicle.Cabin.Door.Row2.IsOpen"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_current_filter_rejects_wildcard_root() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        let error = get_current_error(
+            &broker,
+            make_get_current_request("Vehicle.*", paths_get_filter(&["Speed"])),
+        )
+        .await;
+
+        assert_error(
+            &error,
+            ErrorCode::ErrorBadRequest,
+            "Wildcards are not allowed",
+        );
+    }
+
+    #[tokio::test]
+    async fn get_current_unmatched_filter_path_returns_not_found() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        let error = get_current_error(
+            &broker,
+            make_get_current_request("Vehicle", paths_get_filter(&["Speed", "Unknown"])),
+        )
+        .await;
+
+        assert_error(
+            &error,
+            ErrorCode::ErrorNotFound,
+            "Path not found: Vehicle.Unknown",
+        );
+    }
+
+    /// Combo filter paths are relative to the request path as well.
+    #[tokio::test]
+    async fn subscribe_combo_filter_paths_are_relative() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 7).await;
+
+        let request = make_subscribe_request_with_filter(
+            "Vehicle",
+            proto::SubscribeFilter {
+                parameter_variant: Some(ComboFilter(proto::ComboFilter {
+                    paths_parameter: Some(proto::PathsFilter {
+                        paths: vec!["Speed".to_owned()],
+                    }),
+                    misc_parameter: None,
+                })),
+            },
+        );
+        let mut stream = broker
+            .subscribe_current(request)
+            .await
+            .expect("subscribe_current should succeed")
+            .into_inner();
+
+        let first = stream.next().await.expect("success frame").expect("ok");
+        assert!(matches!(first.message_type, Some(MessageType::Success(_))));
+        let second = stream.next().await.expect("event frame").expect("ok");
+        match second.message_type {
+            Some(MessageType::Event(event)) => {
+                let data = event.data.expect("Event must carry data");
+                assert_eq!(data.data[0].path, "Vehicle.Speed");
+                assert_eq!(extract_int32(&data), 7);
+            }
+            other => panic!("expected Event frame, got {other:?}"),
+        }
     }
 
     #[tokio::test]
