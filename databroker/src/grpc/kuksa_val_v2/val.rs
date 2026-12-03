@@ -3544,6 +3544,170 @@ mod tests {
         result_response.expect("Result should be Ok");
     }
 
+    async fn add_two_bool_actuators(
+        authorized_access: &broker::AuthorizedAccess<'_, '_>,
+    ) -> (i32, i32) {
+        for path in [
+            "Vehicle.ADAS.ABS.IsEnabled",
+            "Vehicle.ADAS.CruiseControl.IsActive",
+        ] {
+            authorized_access
+                .add_entry(
+                    path.to_owned(),
+                    broker::DataType::Bool,
+                    broker::ChangeType::OnChange,
+                    broker::EntryType::Actuator,
+                    "Some funny description".to_owned(),
+                    None, // min
+                    None, // max
+                    None,
+                    None,
+                )
+                .await
+                .expect("Register datapoint should succeed");
+        }
+        let vss_id_abs = authorized_access
+            .get_id_by_path("Vehicle.ADAS.ABS.IsEnabled")
+            .await
+            .expect("Resolving the id of Vehicle.ADAS.ABS.IsEnabled should succeed");
+        let vss_id_cruise_control = authorized_access
+            .get_id_by_path("Vehicle.ADAS.CruiseControl.IsActive")
+            .await
+            .expect("Resolving the id of Vehicle.ADAS.CruiseControl.IsActive should succeed");
+        (vss_id_abs, vss_id_cruise_control)
+    }
+
+    fn batch_actuate_request(paths: &[&str]) -> tonic::Request<BatchActuateRequest> {
+        let mut request = tonic::Request::new(BatchActuateRequest {
+            actuate_requests: paths
+                .iter()
+                .map(|path| ActuateRequest {
+                    signal_id: Some(SignalId {
+                        signal: Some(proto::signal_id::Signal::Path(path.to_string())),
+                    }),
+                    value: Some(Value {
+                        typed_value: Some(proto::value::TypedValue::Bool(true)),
+                    }),
+                })
+                .collect(),
+        });
+        request
+            .extensions_mut()
+            .insert(permissions::ALLOW_ALL.clone());
+        request
+    }
+
+    #[tokio::test]
+    async fn test_batch_actuate_sends_one_request_per_provider_in_order() {
+        let broker = DataBroker::default();
+        let authorized_access = broker.authorized_access(&permissions::ALLOW_ALL);
+        let (vss_id_abs, vss_id_cruise_control) = add_two_bool_actuators(&authorized_access).await;
+
+        let (sender, mut receiver) = mpsc::channel(10);
+        let actuation_provider = Provider {
+            sender,
+            receiver: Mutex::new(None),
+            next_request_id: AtomicU32::new(1),
+        };
+        authorized_access
+            .provide_actuation(
+                vec![vss_id_abs, vss_id_cruise_control],
+                Box::new(actuation_provider),
+            )
+            .await
+            .expect("Registering a new Actuation Provider should succeed");
+
+        for (paths, expected_ids) in [
+            (
+                [
+                    "Vehicle.ADAS.ABS.IsEnabled",
+                    "Vehicle.ADAS.CruiseControl.IsActive",
+                ],
+                [vss_id_abs, vss_id_cruise_control],
+            ),
+            (
+                [
+                    "Vehicle.ADAS.CruiseControl.IsActive",
+                    "Vehicle.ADAS.ABS.IsEnabled",
+                ],
+                [vss_id_cruise_control, vss_id_abs],
+            ),
+        ] {
+            let result_response =
+                proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths)).await;
+            assert!(result_response.is_ok());
+
+            let response = receiver
+                .recv()
+                .await
+                .expect("Option should be Some")
+                .expect("Result should be Ok");
+            let Some(open_provider_stream_response::Action::BatchActuateStreamRequest(
+                batch_actuate_stream_request,
+            )) = response.action
+            else {
+                panic!("Expected a BatchActuateStreamRequest");
+            };
+            let ids: Vec<i32> = batch_actuate_stream_request
+                .actuate_requests
+                .iter()
+                .map(|actuate_request| {
+                    match actuate_request
+                        .signal_id
+                        .as_ref()
+                        .and_then(|signal_id| signal_id.signal.as_ref())
+                    {
+                        Some(proto::signal_id::Signal::Id(id)) => *id,
+                        other => panic!("Expected a signal id, got {other:?}"),
+                    }
+                })
+                .collect();
+            assert_eq!(ids, expected_ids.to_vec());
+
+            // The whole batch went out as one request.
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_batch_actuate_provider_unavailable_forwards_nothing() {
+        let broker = DataBroker::default();
+        let authorized_access = broker.authorized_access(&permissions::ALLOW_ALL);
+        let (vss_id_abs, _) = add_two_bool_actuators(&authorized_access).await;
+
+        // Only Vehicle.ADAS.ABS.IsEnabled has a provider.
+        let (sender, mut receiver) = mpsc::channel(10);
+        let actuation_provider = Provider {
+            sender,
+            receiver: Mutex::new(None),
+            next_request_id: AtomicU32::new(1),
+        };
+        authorized_access
+            .provide_actuation(vec![vss_id_abs], Box::new(actuation_provider))
+            .await
+            .expect("Registering a new Actuation Provider should succeed");
+
+        for paths in [
+            [
+                "Vehicle.ADAS.ABS.IsEnabled",
+                "Vehicle.ADAS.CruiseControl.IsActive",
+            ],
+            [
+                "Vehicle.ADAS.CruiseControl.IsActive",
+                "Vehicle.ADAS.ABS.IsEnabled",
+            ],
+        ] {
+            let result_response =
+                proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths)).await;
+            assert_eq!(
+                result_response.unwrap_err().code(),
+                tonic::Code::Unavailable
+            );
+            // Nothing may be forwarded when the batch is rejected.
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn test_provide_actuation_signal_not_found() {
         let broker = DataBroker::default();
