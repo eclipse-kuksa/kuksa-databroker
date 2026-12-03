@@ -133,7 +133,7 @@ Build the Databroker with the required `viss` and `yoriito` cargo features enabl
 cargo build --bin databroker --features "yoriito-viss viss" --release
 ```
 
-Start the Databroker with the VSS release schema and enable the Yoriito VISS services. Ensure port 55555 is accessible for the gRPC consumer:
+Start the Databroker with the VSS release schema and enable the Yoriito VISS services. The tests connect to the gRPC endpoint set by `viss_grpc_base_url` in `pytest.ini` (default `localhost:55555`):
 
 ```bash
 cargo run --bin databroker --features "yoriito-viss viss" -- \
@@ -144,7 +144,16 @@ cargo run --bin databroker --features "yoriito-viss viss" -- \
   --metadata data/vss-core/vss_release_6.0.json
 ```
 
-### 2. Run the Test Suite
+### 2. Generate the Python gRPC Stubs
+
+The tests import stubs generated from the kuksa.val and Yoriito protos. Install the generator dependencies and generate them from the project root:
+
+```bash
+pip install -r integration_test/requirements-dev.txt
+./integration_test/update-proto.sh
+```
+
+### 3. Run the Test Suite
 
 Navigate to the VISS integration test directory, (activate your Python virtual environment if testing locally), and execute the tests using the correct Python path mappings so the generated protobuf modules are discovered:
 

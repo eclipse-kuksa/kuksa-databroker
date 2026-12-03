@@ -40,9 +40,9 @@ from provider import connected_provider
 # --- FIXTURES ---
 
 @pytest.fixture
-def yoriito_client():
-    # Connect directly to the local Databroker gRPC server
-    channel = grpc.insecure_channel("localhost:55555")
+def yoriito_client(pytestconfig):
+    # Same gRPC endpoint the provider fixture connects to
+    channel = grpc.insecure_channel(pytestconfig.getini("viss_grpc_base_url"))
     stub = consumer_grpc.VISSStub(channel)
     yield stub
     channel.close()
@@ -50,13 +50,14 @@ def yoriito_client():
 # --- BACKGROUND STEPS (GIVEN) ---
 
 @given("the Databroker is running")
-def check_databroker_running():
+def check_databroker_running(pytestconfig):
     """Verify that Databroker gRPC endpoint is reachable."""
-    channel = grpc.insecure_channel("localhost:55555")
+    target = pytestconfig.getini("viss_grpc_base_url")
+    channel = grpc.insecure_channel(target)
     try:
         grpc.channel_ready_future(channel).result(timeout=2)
     except Exception as exc:
-        pytest.fail(f"Databroker is not running on localhost:55555: {exc}")
+        pytest.fail(f"Databroker is not running on {target}: {exc}")
     finally:
         channel.close()
 
