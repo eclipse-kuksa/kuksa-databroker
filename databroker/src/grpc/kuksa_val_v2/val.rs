@@ -52,7 +52,7 @@ use tokio_stream::{
     wrappers::{BroadcastStream, ReceiverStream},
     Stream, StreamExt,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 const MAX_REQUEST_PATH_LENGTH: usize = 1000;
 
@@ -904,7 +904,8 @@ impl proto::val_server::Val for broker::DataBroker {
     //    - Databroker sends BatchActuateStreamRequest -> Provider shall return a BatchActuateStreamResponse,
     //        for every signal requested to indicate if the request was accepted or not.
     //        It is up to the provider to decide if the stream shall be closed,
-    //        as of today Databroker will not react on the received error message.
+    //        as of today Databroker will not react on the received error message,
+    //        it only logs it as a warning.
     //
     async fn open_provider_stream(
         &self,
@@ -979,7 +980,7 @@ impl proto::val_server::Val for broker::DataBroker {
                                                                 }
                                                             }
                                                             msg = format!("{}, error code: {}, error message: {}", msg, error.code, error.message);
-                                                            debug!(msg)
+                                                            warn!(msg)
                                                         }
                                                     }
                                                 }
