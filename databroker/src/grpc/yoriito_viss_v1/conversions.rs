@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ********************************************************************************/
 use crate::broker;
+use crate::grpc::PathTooLong;
 use crate::types::DataValue;
 use databroker_proto::yoriito::viss::v1 as proto;
 use databroker_proto::yoriito::viss::v1::{
@@ -491,6 +492,16 @@ impl From<&broker::SubscriptionError> for proto::Error {
                 reason: Reason::ReasonInvalidToken.into(),
                 description: Some("Permission expired".into()),
             },
+        }
+    }
+}
+
+impl From<PathTooLong> for proto::Error {
+    fn from(error: PathTooLong) -> Self {
+        proto::Error {
+            number: proto::ErrorCode::ErrorBadRequest.into(),
+            reason: proto::ErrorReason::ReasonInvalidData.into(),
+            description: Some(error.to_string()),
         }
     }
 }

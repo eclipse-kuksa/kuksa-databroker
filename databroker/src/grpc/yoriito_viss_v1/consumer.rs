@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::SystemTime;
 
+use crate::grpc::check_path_length;
 use crate::path_selection::{self, SelectionError};
 use crate::permissions::Permissions;
 use databroker_proto::yoriito::viss::v1::{
@@ -32,8 +33,6 @@ use databroker_proto::yoriito::viss::v1::{
 use std::collections::HashSet;
 use tokio_stream::Stream;
 use tracing::debug;
-
-const MAX_REQUEST_PATH_LENGTH: usize = 1000;
 
 // Request failures are reported in-band through the `error` variant of each
 // response, as the Yoriito VISS protocol defines. gRPC status codes are only
@@ -73,15 +72,6 @@ fn unsupported(description: impl Into<String>) -> proto::Error {
         ErrorReason::ReasonBadRequest,
         description,
     )
-}
-
-fn check_path_length(path: &str) -> Result<(), proto::Error> {
-    if path.len() > MAX_REQUEST_PATH_LENGTH {
-        return Err(invalid_data(format!(
-            "Path exceeds maximum length of {MAX_REQUEST_PATH_LENGTH}"
-        )));
-    }
-    Ok(())
 }
 
 fn selection_error(error: SelectionError) -> proto::Error {
@@ -505,6 +495,7 @@ mod tests {
     use super::*;
     use crate::{
         broker::{self, DataBroker},
+        grpc::MAX_REQUEST_PATH_LENGTH,
         permissions,
     };
     use databroker_proto::yoriito::viss::v1::consumer::viss_server::Viss;
