@@ -10,6 +10,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  ********************************************************************************/
+use super::conversions;
 use crate::broker::{self, ReadError};
 
 use std::collections::HashMap;
@@ -88,13 +89,17 @@ async fn subscribe_entries(
     request: SubscribeCurrentRequest,
 ) -> Result<(uuid::Uuid, impl Stream<Item = Option<broker::EntryUpdates>>), proto::Error> {
     let mut paths = vec![request.path];
-    let mut interval_ms: Option<u32> = None;
 
-    let mut apply_misc_filter = |misc: proto::MiscFilter| match misc.parameter_variant {
-        Some(TimebasedParameter(t)) => {
-            interval_ms = Some(t.period);
-            Ok(())
-        }
+    // NOTE: the broker's `interval_ms` is a throttle on change notifications
+    // (minimum time between emissions), not a periodic sampling/emission
+    // timer as the time-based filter's `period` is documented. A stationary
+    // signal only emits its initial event, and a change inside the window
+    // can be dropped without a later event. Reject until true periodic
+    // sampling is implemented, rather than silently misbehave.
+    let apply_misc_filter = |misc: proto::MiscFilter| match misc.parameter_variant {
+        Some(TimebasedParameter(_)) => Err(unsupported(
+            "Time based filter (periodic sampling) is not yet supported",
+        )),
         Some(_) => Err(unsupported("Only time based filter is supported")),
         None => Ok(()),
     };
@@ -122,11 +127,23 @@ async fn subscribe_entries(
             .get_id_by_path(path)
             .await
             .ok_or_else(|| not_found(path))?;
+        broker.can_read(path).map_err(|error| match error {
+            crate::permissions::PermissionError::Denied => viss_error(
+                ErrorCode::ErrorForbidden,
+                ErrorReason::ReasonForbiddenRequest,
+                format!("Not authorized to read: {path}"),
+            ),
+            crate::permissions::PermissionError::Expired => viss_error(
+                ErrorCode::ErrorUnauthorized,
+                ErrorReason::ReasonInvalidToken,
+                "Permission expired",
+            ),
+        })?;
         valid_requests.insert(id, HashSet::from([broker::Field::Datapoint]));
     }
 
     broker
-        .subscribe_with_id(valid_requests, None, interval_ms)
+        .subscribe_with_id(valid_requests, None, None)
         .await
         .map_err(|error| proto::Error::from(&error))
 }
@@ -163,26 +180,31 @@ async fn get_current_data(
         .get_values_broker(signal_ids)
         .await
         .map_err(|(error, _): (ReadError, _)| proto::Error::from(&error))?;
-    let data = requested
-        .into_iter()
-        .map(|(path, signal_id)| {
-            // get_values_broker may omit signals not covered by a provider; do not silently drop requested paths.
-            let datapoint = values.entries.get(&signal_id).ok_or_else(|| {
-                viss_error(
-                    ErrorCode::ErrorInternalServerError,
-                    ErrorReason::ReasonInternalServerError,
-                    format!(
-                        "No value available for requested signal (id: {})",
-                        signal_id.id()
-                    ),
-                )
-            })?;
-            Ok(proto::DataPackageCurrent {
-                path,
-                dp: vec![datapoint.clone().into()],
-            })
-        })
-        .collect::<Result<Vec<_>, proto::Error>>()?;
+    let mut data = Vec::with_capacity(requested.len());
+    for (path, signal_id) in requested {
+        // get_values_broker may omit signals not covered by a provider; do not silently drop requested paths.
+        let datapoint = values.entries.get(&signal_id).ok_or_else(|| {
+            viss_error(
+                ErrorCode::ErrorInternalServerError,
+                ErrorReason::ReasonInternalServerError,
+                format!(
+                    "No value available for requested signal (id: {})",
+                    signal_id.id()
+                ),
+            )
+        })?;
+        let data_type = broker
+            .get_metadata(signal_id.id())
+            .await
+            .map(|metadata| metadata.data_type);
+        data.push(proto::DataPackageCurrent {
+            path,
+            dp: vec![conversions::datapoint_to_proto(
+                datapoint.clone(),
+                data_type.as_ref(),
+            )],
+        });
+    }
     Ok(proto::DataPackagesCurrent { data })
 }
 
@@ -310,10 +332,11 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
     ) -> Result<tonic::Response<Self::SubscribeCurrentStream>, tonic::Status> {
         debug!(?request);
         let (_, extensions, message) = request.into_parts();
-        let broker = match extensions.get::<Permissions>() {
-            Some(permissions) => self.authorized_access(permissions),
+        let permissions = match extensions.get::<Permissions>() {
+            Some(permissions) => permissions.clone(),
             None => return Err(tonic::Status::unauthenticated("Unauthenticated")),
         };
+        let broker = self.authorized_access(&permissions);
 
         let (subscription_id, broker_stream) = match subscribe_entries(&broker, message).await {
             Ok(subscription) => subscription,
@@ -332,6 +355,7 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
         };
 
         let sid = subscription_id.to_string();
+        let data_broker = self.clone();
 
         let out = async_stream::stream! {
             // First frame is the Success message with subscription ID
@@ -344,7 +368,24 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
 
             for await updates in broker_stream {
                 let Some(updates) = updates else { continue };
-                let data: proto::DataPackagesCurrent = updates.into();
+                let auth = data_broker.authorized_access(&permissions);
+                let mut entries = Vec::with_capacity(updates.updates.len());
+                for notification in updates.updates {
+                    let (Some(path), Some(datapoint)) =
+                        (notification.update.path, notification.update.datapoint)
+                    else {
+                        continue;
+                    };
+                    let data_type = auth
+                        .get_metadata(notification.id)
+                        .await
+                        .map(|metadata| metadata.data_type);
+                    entries.push(proto::DataPackageCurrent {
+                        path,
+                        dp: vec![conversions::datapoint_to_proto(datapoint, data_type.as_ref())],
+                    });
+                }
+                let data = proto::DataPackagesCurrent { data: entries };
                 if !data.data.is_empty() {
                     yield Ok(SubscribeCurrentResponse {
                         ts: super::conversions::system_time_to_i64(SystemTime::now()),

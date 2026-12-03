@@ -1428,6 +1428,15 @@ impl AuthorizedAccess<'_, '_> {
             .map(|metadata| metadata.id)
     }
 
+    /// Checks whether the held permissions grant read access to `path`.
+    ///
+    /// [`Self::get_id_by_path`] resolves a path to an id regardless of read
+    /// permission; callers that need to reject unauthorized requests (rather
+    /// than silently drop them later) must check this explicitly.
+    pub fn can_read(&self, path: &str) -> Result<(), PermissionError> {
+        self.permissions.can_read(path)
+    }
+
     pub async fn get_datapoint(&self, id: i32) -> Result<Datapoint, ReadError> {
         self.broker
             .database
