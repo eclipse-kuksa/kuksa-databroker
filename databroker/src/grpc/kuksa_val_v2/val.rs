@@ -3544,16 +3544,22 @@ mod tests {
         result_response.expect("Result should be Ok");
     }
 
-    async fn add_two_bool_actuators(
+    const ABS_IS_ENABLED: &str = "Vehicle.ADAS.ABS.IsEnabled";
+    const CRUISE_CONTROL_IS_ACTIVE: &str = "Vehicle.ADAS.CruiseControl.IsActive";
+    const ESC_IS_ENABLED: &str = "Vehicle.ADAS.ESC.IsEnabled";
+    const TCS_IS_ENABLED: &str = "Vehicle.ADAS.TCS.IsEnabled";
+
+    type ProviderStreamReceiver = mpsc::Receiver<Result<OpenProviderStreamResponse, tonic::Status>>;
+
+    async fn add_bool_actuators(
         authorized_access: &broker::AuthorizedAccess<'_, '_>,
-    ) -> (i32, i32) {
-        for path in [
-            "Vehicle.ADAS.ABS.IsEnabled",
-            "Vehicle.ADAS.CruiseControl.IsActive",
-        ] {
+        paths: &[&str],
+    ) -> Vec<i32> {
+        let mut vss_ids = Vec::new();
+        for path in paths {
             authorized_access
                 .add_entry(
-                    path.to_owned(),
+                    path.to_string(),
                     broker::DataType::Bool,
                     broker::ChangeType::OnChange,
                     broker::EntryType::Actuator,
@@ -3565,16 +3571,33 @@ mod tests {
                 )
                 .await
                 .expect("Register datapoint should succeed");
+            vss_ids.push(
+                authorized_access
+                    .get_id_by_path(path)
+                    .await
+                    .expect("Resolving the id of the datapoint should succeed"),
+            );
         }
-        let vss_id_abs = authorized_access
-            .get_id_by_path("Vehicle.ADAS.ABS.IsEnabled")
+        vss_ids
+    }
+
+    /// Registers an actuation provider for `vss_ids` and returns the receiving
+    /// end of its stream.
+    async fn register_actuation_provider(
+        authorized_access: &broker::AuthorizedAccess<'_, '_>,
+        vss_ids: Vec<i32>,
+    ) -> ProviderStreamReceiver {
+        let (sender, receiver) = mpsc::channel(10);
+        let actuation_provider = Provider {
+            sender,
+            receiver: Mutex::new(None),
+            next_request_id: AtomicU32::new(1),
+        };
+        authorized_access
+            .provide_actuation(vss_ids, Box::new(actuation_provider))
             .await
-            .expect("Resolving the id of Vehicle.ADAS.ABS.IsEnabled should succeed");
-        let vss_id_cruise_control = authorized_access
-            .get_id_by_path("Vehicle.ADAS.CruiseControl.IsActive")
-            .await
-            .expect("Resolving the id of Vehicle.ADAS.CruiseControl.IsActive should succeed");
-        (vss_id_abs, vss_id_cruise_control)
+            .expect("Registering a new Actuation Provider should succeed");
+        receiver
     }
 
     fn batch_actuate_request(paths: &[&str]) -> tonic::Request<BatchActuateRequest> {
@@ -3597,39 +3620,59 @@ mod tests {
         request
     }
 
+    /// Takes the next message from a provider stream, checks that it is a
+    /// BatchActuateStreamRequest and returns the ids it asks to actuate.
+    fn next_batch_actuate_ids(receiver: &mut ProviderStreamReceiver) -> Vec<i32> {
+        let response = receiver
+            .try_recv()
+            .expect("The provider should have received a request")
+            .expect("Result should be Ok");
+        let Some(open_provider_stream_response::Action::BatchActuateStreamRequest(
+            batch_actuate_stream_request,
+        )) = response.action
+        else {
+            panic!("Expected a BatchActuateStreamRequest");
+        };
+        batch_actuate_stream_request
+            .actuate_requests
+            .iter()
+            .map(|actuate_request| {
+                match actuate_request
+                    .signal_id
+                    .as_ref()
+                    .and_then(|signal_id| signal_id.signal.as_ref())
+                {
+                    Some(proto::signal_id::Signal::Id(id)) => *id,
+                    other => panic!("Expected a signal id, got {other:?}"),
+                }
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn test_batch_actuate_sends_one_request_per_provider_in_order() {
         let broker = DataBroker::default();
         let authorized_access = broker.authorized_access(&permissions::ALLOW_ALL);
-        let (vss_id_abs, vss_id_cruise_control) = add_two_bool_actuators(&authorized_access).await;
+        let vss_ids = add_bool_actuators(
+            &authorized_access,
+            &[ABS_IS_ENABLED, CRUISE_CONTROL_IS_ACTIVE],
+        )
+        .await;
+        let (vss_id_abs, vss_id_cruise_control) = (vss_ids[0], vss_ids[1]);
 
-        let (sender, mut receiver) = mpsc::channel(10);
-        let actuation_provider = Provider {
-            sender,
-            receiver: Mutex::new(None),
-            next_request_id: AtomicU32::new(1),
-        };
-        authorized_access
-            .provide_actuation(
-                vec![vss_id_abs, vss_id_cruise_control],
-                Box::new(actuation_provider),
-            )
-            .await
-            .expect("Registering a new Actuation Provider should succeed");
+        let mut receiver = register_actuation_provider(
+            &authorized_access,
+            vec![vss_id_abs, vss_id_cruise_control],
+        )
+        .await;
 
         for (paths, expected_ids) in [
             (
-                [
-                    "Vehicle.ADAS.ABS.IsEnabled",
-                    "Vehicle.ADAS.CruiseControl.IsActive",
-                ],
+                [ABS_IS_ENABLED, CRUISE_CONTROL_IS_ACTIVE],
                 [vss_id_abs, vss_id_cruise_control],
             ),
             (
-                [
-                    "Vehicle.ADAS.CruiseControl.IsActive",
-                    "Vehicle.ADAS.ABS.IsEnabled",
-                ],
+                [CRUISE_CONTROL_IS_ACTIVE, ABS_IS_ENABLED],
                 [vss_id_cruise_control, vss_id_abs],
             ),
         ] {
@@ -3637,33 +3680,7 @@ mod tests {
                 proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths)).await;
             assert!(result_response.is_ok());
 
-            let response = receiver
-                .recv()
-                .await
-                .expect("Option should be Some")
-                .expect("Result should be Ok");
-            let Some(open_provider_stream_response::Action::BatchActuateStreamRequest(
-                batch_actuate_stream_request,
-            )) = response.action
-            else {
-                panic!("Expected a BatchActuateStreamRequest");
-            };
-            let ids: Vec<i32> = batch_actuate_stream_request
-                .actuate_requests
-                .iter()
-                .map(|actuate_request| {
-                    match actuate_request
-                        .signal_id
-                        .as_ref()
-                        .and_then(|signal_id| signal_id.signal.as_ref())
-                    {
-                        Some(proto::signal_id::Signal::Id(id)) => *id,
-                        other => panic!("Expected a signal id, got {other:?}"),
-                    }
-                })
-                .collect();
-            assert_eq!(ids, expected_ids.to_vec());
-
+            assert_eq!(next_batch_actuate_ids(&mut receiver), expected_ids.to_vec());
             // The whole batch went out as one request.
             assert!(receiver.try_recv().is_err());
         }
@@ -3673,39 +3690,181 @@ mod tests {
     async fn test_batch_actuate_provider_unavailable_forwards_nothing() {
         let broker = DataBroker::default();
         let authorized_access = broker.authorized_access(&permissions::ALLOW_ALL);
-        let (vss_id_abs, _) = add_two_bool_actuators(&authorized_access).await;
+        let vss_ids = add_bool_actuators(
+            &authorized_access,
+            &[ABS_IS_ENABLED, CRUISE_CONTROL_IS_ACTIVE],
+        )
+        .await;
 
         // Only Vehicle.ADAS.ABS.IsEnabled has a provider.
-        let (sender, mut receiver) = mpsc::channel(10);
-        let actuation_provider = Provider {
-            sender,
-            receiver: Mutex::new(None),
-            next_request_id: AtomicU32::new(1),
-        };
-        authorized_access
-            .provide_actuation(vec![vss_id_abs], Box::new(actuation_provider))
-            .await
-            .expect("Registering a new Actuation Provider should succeed");
+        let mut receiver = register_actuation_provider(&authorized_access, vec![vss_ids[0]]).await;
 
         for paths in [
-            [
-                "Vehicle.ADAS.ABS.IsEnabled",
-                "Vehicle.ADAS.CruiseControl.IsActive",
-            ],
-            [
-                "Vehicle.ADAS.CruiseControl.IsActive",
-                "Vehicle.ADAS.ABS.IsEnabled",
-            ],
+            [ABS_IS_ENABLED, CRUISE_CONTROL_IS_ACTIVE],
+            [CRUISE_CONTROL_IS_ACTIVE, ABS_IS_ENABLED],
         ] {
-            let result_response =
-                proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths)).await;
-            assert_eq!(
-                result_response.unwrap_err().code(),
-                tonic::Code::Unavailable
-            );
+            let status =
+                proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths))
+                    .await
+                    .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert!(status
+                .message()
+                .contains("No actuation provider is currently registered"));
             // Nothing may be forwarded when the batch is rejected.
             assert!(receiver.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn test_batch_actuate_splits_batch_between_two_providers() {
+        let broker = DataBroker::default();
+        let authorized_access = broker.authorized_access(&permissions::ALLOW_ALL);
+        let vss_ids = add_bool_actuators(
+            &authorized_access,
+            &[
+                ABS_IS_ENABLED,
+                CRUISE_CONTROL_IS_ACTIVE,
+                ESC_IS_ENABLED,
+                TCS_IS_ENABLED,
+            ],
+        )
+        .await;
+        let (vss_id_abs, vss_id_cruise_control, vss_id_esc, vss_id_tcs) =
+            (vss_ids[0], vss_ids[1], vss_ids[2], vss_ids[3]);
+
+        // Provider A serves ABS and ESC, provider B serves CruiseControl and TCS.
+        let mut receiver_a =
+            register_actuation_provider(&authorized_access, vec![vss_id_abs, vss_id_esc]).await;
+        let mut receiver_b = register_actuation_provider(
+            &authorized_access,
+            vec![vss_id_cruise_control, vss_id_tcs],
+        )
+        .await;
+
+        // The signals of the two providers are interleaved in the request.
+        for (paths, expected_ids_a, expected_ids_b) in [
+            (
+                [
+                    ABS_IS_ENABLED,
+                    CRUISE_CONTROL_IS_ACTIVE,
+                    ESC_IS_ENABLED,
+                    TCS_IS_ENABLED,
+                ],
+                [vss_id_abs, vss_id_esc],
+                [vss_id_cruise_control, vss_id_tcs],
+            ),
+            (
+                [
+                    TCS_IS_ENABLED,
+                    ESC_IS_ENABLED,
+                    CRUISE_CONTROL_IS_ACTIVE,
+                    ABS_IS_ENABLED,
+                ],
+                [vss_id_esc, vss_id_abs],
+                [vss_id_tcs, vss_id_cruise_control],
+            ),
+        ] {
+            let result_response =
+                proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths)).await;
+            assert!(result_response.is_ok());
+
+            // Each provider gets exactly its own signals, in request order,
+            // as a single request.
+            assert_eq!(
+                next_batch_actuate_ids(&mut receiver_a),
+                expected_ids_a.to_vec()
+            );
+            assert!(receiver_a.try_recv().is_err());
+            assert_eq!(
+                next_batch_actuate_ids(&mut receiver_b),
+                expected_ids_b.to_vec()
+            );
+            assert!(receiver_b.try_recv().is_err());
+        }
+    }
+
+    /// Two providers, where the one serving CruiseControl is not usable
+    /// (stream closed or permissions expired). A batch that touches both
+    /// providers must be rejected without forwarding anything to the
+    /// working provider.
+    async fn assert_batch_actuate_with_one_broken_provider_forwards_nothing(
+        expire_permissions: bool,
+    ) {
+        let broker = DataBroker::default();
+        let authorized_access = broker.authorized_access(&permissions::ALLOW_ALL);
+        let vss_ids = add_bool_actuators(
+            &authorized_access,
+            &[ABS_IS_ENABLED, CRUISE_CONTROL_IS_ACTIVE],
+        )
+        .await;
+        let (vss_id_abs, vss_id_cruise_control) = (vss_ids[0], vss_ids[1]);
+
+        let mut receiver_working =
+            register_actuation_provider(&authorized_access, vec![vss_id_abs]).await;
+
+        let (expected_code, expected_message) = if expire_permissions {
+            let expiring_permissions = permissions::Permissions::builder()
+                .add_read_permission(permissions::Permission::All)
+                .add_provide_actuation_permission(permissions::Permission::All)
+                .expires_at(std::time::SystemTime::now() + std::time::Duration::from_millis(500))
+                .build()
+                .expect("Building the permissions should succeed");
+            let expiring_access = broker.authorized_access(&expiring_permissions);
+            let _receiver_expired =
+                register_actuation_provider(&expiring_access, vec![vss_id_cruise_control]).await;
+            while !expiring_permissions.is_expired() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            (tonic::Code::Unauthenticated, "expired")
+        } else {
+            let receiver_disconnected =
+                register_actuation_provider(&authorized_access, vec![vss_id_cruise_control]).await;
+            // Closing the stream leaves the provider registered but no longer
+            // connected.
+            drop(receiver_disconnected);
+            (tonic::Code::Unavailable, "is no longer connected")
+        };
+
+        for paths in [
+            [ABS_IS_ENABLED, CRUISE_CONTROL_IS_ACTIVE],
+            [CRUISE_CONTROL_IS_ACTIVE, ABS_IS_ENABLED],
+        ] {
+            let status =
+                proto::val_server::Val::batch_actuate(&broker, batch_actuate_request(&paths))
+                    .await
+                    .unwrap_err();
+            assert_eq!(status.code(), expected_code);
+            assert!(
+                status.message().contains(expected_message),
+                "unexpected message: {}",
+                status.message()
+            );
+            // The working provider must not receive its part of the batch.
+            assert!(receiver_working.try_recv().is_err());
+        }
+
+        // The working provider on its own is still actuated.
+        let result_response = proto::val_server::Val::batch_actuate(
+            &broker,
+            batch_actuate_request(&[ABS_IS_ENABLED]),
+        )
+        .await;
+        assert!(result_response.is_ok());
+        assert_eq!(
+            next_batch_actuate_ids(&mut receiver_working),
+            vec![vss_id_abs]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_batch_actuate_two_providers_one_disconnected_forwards_nothing() {
+        assert_batch_actuate_with_one_broken_provider_forwards_nothing(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_batch_actuate_two_providers_one_expired_forwards_nothing() {
+        assert_batch_actuate_with_one_broken_provider_forwards_nothing(true).await;
     }
 
     #[tokio::test]
