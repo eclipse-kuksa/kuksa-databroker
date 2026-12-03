@@ -481,6 +481,16 @@ impl From<&broker::SubscriptionError> for proto::Error {
                 reason: Reason::ReasonInternalServerError.into(),
                 description: Some("Internal Error".into()),
             },
+            broker::SubscriptionError::PermissionDenied => proto::Error {
+                number: Code::ErrorForbidden.into(),
+                reason: Reason::ReasonForbiddenRequest.into(),
+                description: Some("Permission denied for some entries".into()),
+            },
+            broker::SubscriptionError::PermissionExpired => proto::Error {
+                number: Code::ErrorUnauthorized.into(),
+                reason: Reason::ReasonInvalidToken.into(),
+                description: Some("Permission expired".into()),
+            },
         }
     }
 }

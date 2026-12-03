@@ -173,6 +173,8 @@ pub enum SubscriptionError {
     InvalidInput,
     InvalidBufferSize,
     InternalError,
+    PermissionDenied,
+    PermissionExpired,
 }
 
 #[derive(Clone)]
@@ -1428,15 +1430,6 @@ impl AuthorizedAccess<'_, '_> {
             .map(|metadata| metadata.id)
     }
 
-    /// Checks whether the held permissions grant read access to `path`.
-    ///
-    /// [`Self::get_id_by_path`] resolves a path to an id regardless of read
-    /// permission; callers that need to reject unauthorized requests (rather
-    /// than silently drop them later) must check this explicitly.
-    pub fn can_read(&self, path: &str) -> Result<(), PermissionError> {
-        self.permissions.can_read(path)
-    }
-
     pub async fn get_datapoint(&self, id: i32) -> Result<Datapoint, ReadError> {
         self.broker
             .database
@@ -1628,6 +1621,29 @@ impl AuthorizedAccess<'_, '_> {
     ) -> Result<(Uuid, impl Stream<Item = Option<EntryUpdates>>), SubscriptionError> {
         if valid_entries.is_empty() {
             return Err(SubscriptionError::InvalidInput);
+        }
+
+        {
+            // Reject unauthorized entries up front: without this, a caller
+            // without read permission would still get a subscription (with
+            // no notifications ever delivered for that entry), and could
+            // never unsubscribe since `unsubscribe` itself requires read
+            // permission on every subscribed entry.
+            let db = self.broker.database.read().await;
+            for id in valid_entries.keys() {
+                let Some(entry) = db.entries.get(id) else {
+                    continue;
+                };
+                match self.permissions.can_read(&entry.metadata.path) {
+                    Ok(()) => {}
+                    Err(PermissionError::Denied) => {
+                        return Err(SubscriptionError::PermissionDenied)
+                    }
+                    Err(PermissionError::Expired) => {
+                        return Err(SubscriptionError::PermissionExpired)
+                    }
+                }
+            }
         }
 
         let channel_capacity = if let Some(cap) = buffer_size {
@@ -5929,5 +5945,27 @@ pub mod tests {
             .await
             .change_subscriptions
             .contains_key(&subscription_id));
+    }
+
+    /// A caller without read permission must be rejected up front: otherwise
+    /// it would receive a subscription that never delivers notifications and
+    /// that it could never cancel (`unsubscribe` itself requires read
+    /// permission on every subscribed entry).
+    #[tokio::test]
+    async fn test_subscribe_denied_without_read_permission() {
+        let broker = DataBroker::default();
+        let id =
+            add_unsubscribe_test_entry(&broker.authorized_access(&permissions::ALLOW_ALL)).await;
+
+        let result = broker
+            .authorized_access(&permissions::ALLOW_NONE)
+            .subscribe_with_id(
+                HashMap::from([(id, HashSet::from([Field::Datapoint]))]),
+                None,
+                None,
+            )
+            .await;
+
+        assert!(matches!(result, Err(SubscriptionError::PermissionDenied)));
     }
 }
