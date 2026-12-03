@@ -1415,6 +1415,128 @@ mod tests {
         assert_error(&error, ErrorCode::ErrorBadRequest, "maximum length");
     }
 
+    /// Filters without a parameter set leave the subscription unfiltered.
+    #[tokio::test]
+    async fn subscribe_accepts_filters_without_parameters() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        let filters = [
+            proto::SubscribeFilter {
+                parameter_variant: None,
+            },
+            proto::SubscribeFilter {
+                parameter_variant: Some(MiscParameter(proto::MiscFilter {
+                    parameter_variant: None,
+                })),
+            },
+        ];
+        for filter in filters {
+            let mut stream = broker
+                .subscribe_current(make_subscribe_request_with_filter("Vehicle.Speed", filter))
+                .await
+                .expect("subscribe_current should succeed")
+                .into_inner();
+            let first = stream.next().await.expect("success frame").expect("ok");
+            assert!(matches!(first.message_type, Some(MessageType::Success(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_time_based_filter() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        let request = make_subscribe_request_with_filter(
+            "Vehicle.Speed",
+            proto::SubscribeFilter {
+                parameter_variant: Some(MiscParameter(proto::MiscFilter {
+                    parameter_variant: Some(TimebasedParameter(proto::TimebasedFilter {
+                        period: 100,
+                    })),
+                })),
+            },
+        );
+        let error = subscribe_error(&broker, request).await;
+
+        assert_error(&error, ErrorCode::ErrorBadRequest, "not yet supported");
+    }
+
+    #[tokio::test]
+    async fn subscribe_paths_filter_is_relative() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 7).await;
+
+        let request = make_subscribe_request_with_filter(
+            "Vehicle",
+            proto::SubscribeFilter {
+                parameter_variant: Some(PathsParameter(proto::PathsFilter {
+                    paths: vec!["Speed".to_owned()],
+                })),
+            },
+        );
+        let mut stream = broker
+            .subscribe_current(request)
+            .await
+            .expect("subscribe_current should succeed")
+            .into_inner();
+
+        let first = stream.next().await.expect("success frame").expect("ok");
+        assert!(matches!(first.message_type, Some(MessageType::Success(_))));
+        let second = stream.next().await.expect("event frame").expect("ok");
+        let Some(MessageType::Event(event)) = second.message_type else {
+            panic!("expected Event frame");
+        };
+        assert_eq!(
+            event.data.expect("event data").data[0].path,
+            "Vehicle.Speed"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_current_rejects_empty_paths_filter() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        let error = get_current_error(
+            &broker,
+            make_get_current_request("Vehicle", paths_get_filter(&[])),
+        )
+        .await;
+
+        assert_error(&error, ErrorCode::ErrorBadRequest, "at least one path");
+    }
+
+    /// Read permission errors from the broker are reported in-band for both
+    /// GetCurrent and SubscribeCurrent.
+    #[tokio::test]
+    async fn data_requests_report_permission_errors_in_band() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 42).await;
+
+        let no_read = permissions::Permissions::builder().build().unwrap();
+        let expired = permissions::Permissions::builder()
+            .add_read_permission(permissions::Permission::All)
+            .expires_at(SystemTime::now() - std::time::Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let cases = [
+            (no_read, ErrorCode::ErrorForbidden),
+            (expired, ErrorCode::ErrorUnauthorized),
+        ];
+        for (permissions, code) in cases {
+            let mut get_request = make_get_current_request("Vehicle.Speed", None);
+            get_request.extensions_mut().insert(permissions.clone());
+            let error = get_current_error(&broker, get_request).await;
+            assert_eq!(error.number(), code, "GetCurrent: {error:?}");
+
+            let mut subscribe_request = make_subscribe_request("Vehicle.Speed");
+            subscribe_request.extensions_mut().insert(permissions);
+            let error = subscribe_error(&broker, subscribe_request).await;
+            assert_eq!(error.number(), code, "SubscribeCurrent: {error:?}");
+        }
+    }
+
     /// Only the time based misc filter is supported, also inside a combo filter.
     #[tokio::test]
     async fn subscribe_rejects_unsupported_misc_filter() {

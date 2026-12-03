@@ -5965,6 +5965,71 @@ pub mod tests {
             .contains_key(&subscription_id));
     }
 
+    /// `publish_provider_error` and `unsubscribe` take the subscriptions and
+    /// database locks in opposite orders; neither may hold both at once, or
+    /// running them concurrently deadlocks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_publish_provider_error_concurrent_with_unsubscribe() {
+        let broker = DataBroker::default();
+        let access = broker.authorized_access(&permissions::ALLOW_ALL);
+        let id = add_unsubscribe_test_entry(&access).await;
+        let provider = access
+            .register_signals(
+                HashMap::from([(SignalId::new(id), TimeInterval::new(0))]),
+                Box::new(CountingSignalProvider {
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }),
+            )
+            .await
+            .expect("register provider");
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..20 {
+                let mut subscriptions = Vec::new();
+                for _ in 0..50 {
+                    let (subscription_id, stream) = access
+                        .subscribe_with_id(
+                            HashMap::from([(id, HashSet::from([Field::Datapoint]))]),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("subscribe should succeed");
+                    subscriptions.push((subscription_id, stream));
+                }
+                let mut tasks = Vec::new();
+                for (subscription_id, _stream) in &subscriptions {
+                    let subscription_id = *subscription_id;
+                    let publisher = broker.clone();
+                    tasks.push(tokio::spawn(async move {
+                        publisher
+                            .authorized_access(&permissions::ALLOW_ALL)
+                            .publish_provider_error(provider)
+                            .await
+                            .expect("publish_provider_error should succeed");
+                    }));
+                    let unsubscriber = broker.clone();
+                    tasks.push(tokio::spawn(async move {
+                        unsubscriber
+                            .authorized_access(&permissions::ALLOW_ALL)
+                            .unsubscribe(subscription_id)
+                            .await
+                            .expect("unsubscribe should succeed");
+                    }));
+                }
+                for task in tasks {
+                    task.await.expect("task should not panic");
+                }
+            }
+        })
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "publish_provider_error and unsubscribe deadlocked"
+        );
+    }
+
     /// A caller without read permission must be rejected up front: otherwise
     /// it would receive a subscription that never delivers notifications and
     /// that it could never cancel (`unsubscribe` itself requires read

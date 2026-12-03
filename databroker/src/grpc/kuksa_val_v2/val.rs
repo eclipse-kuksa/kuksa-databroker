@@ -1676,6 +1676,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_value_path_too_long() {
+        let broker = DataBroker::default();
+
+        let request = proto::GetValueRequest {
+            signal_id: Some(proto::SignalId {
+                signal: Some(proto::signal_id::Signal::Path(
+                    "a".repeat(crate::grpc::MAX_REQUEST_PATH_LENGTH + 1),
+                )),
+            }),
+        };
+        let mut get_value_request = tonic::Request::new(request);
+        get_value_request
+            .extensions_mut()
+            .insert(permissions::ALLOW_ALL.clone());
+
+        let status = broker
+            .get_value(get_value_request)
+            .await
+            .expect_err("an overlong path must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
     async fn test_get_value_with_signal_id_none() {
         let broker = DataBroker::default();
 

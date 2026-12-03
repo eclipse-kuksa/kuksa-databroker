@@ -1432,9 +1432,110 @@ mod tests {
                         "Internal Error",
                     ),
                 ),
+                (
+                    broker::SubscriptionError::PermissionDenied,
+                    error(
+                        Code::ErrorForbidden,
+                        Reason::ReasonForbiddenRequest,
+                        "Permission denied for some entries",
+                    ),
+                ),
+                (
+                    broker::SubscriptionError::PermissionExpired,
+                    error(
+                        Code::ErrorUnauthorized,
+                        Reason::ReasonInvalidToken,
+                        "Permission expired",
+                    ),
+                ),
             ];
             for (subscription_error, expected) in cases {
                 assert_eq!(proto::Error::from(&subscription_error), expected);
+            }
+        }
+
+        #[test]
+        fn actuation_errors() {
+            use broker::ActuationError as Actuation;
+            use proto::ErrorCode as Code;
+            use proto::ErrorReason as Reason;
+
+            let cases = [
+                (
+                    Actuation::NotFound,
+                    error(
+                        Code::ErrorNotFound,
+                        Reason::ReasonUnavailableData,
+                        "Not Found",
+                    ),
+                ),
+                (
+                    Actuation::WrongType,
+                    error(
+                        Code::ErrorBadRequest,
+                        Reason::ReasonInvalidData,
+                        "Wrong Type",
+                    ),
+                ),
+                (
+                    Actuation::OutOfBounds,
+                    error(
+                        Code::ErrorBadRequest,
+                        Reason::ReasonInvalidData,
+                        "Out of Bounds",
+                    ),
+                ),
+                (
+                    Actuation::UnsupportedType,
+                    error(
+                        Code::ErrorBadRequest,
+                        Reason::ReasonInvalidData,
+                        "Unsupported Type",
+                    ),
+                ),
+                (
+                    Actuation::PermissionDenied,
+                    error(
+                        Code::ErrorForbidden,
+                        Reason::ReasonForbiddenRequest,
+                        "Permission Denied",
+                    ),
+                ),
+                (
+                    Actuation::PermissionExpired,
+                    error(
+                        Code::ErrorUnauthorized,
+                        Reason::ReasonInvalidToken,
+                        "Permission Expired",
+                    ),
+                ),
+                (
+                    Actuation::ProviderNotAvailable,
+                    error(
+                        Code::ErrorServiceUnavailable,
+                        Reason::ReasonServiceUnavailable,
+                        "Provider Not Available",
+                    ),
+                ),
+                (
+                    Actuation::ProviderAlreadyExists,
+                    error(
+                        Code::ErrorInternalServerError,
+                        Reason::ReasonInternalServerError,
+                        "Provider Already Exists",
+                    ),
+                ),
+                (
+                    Actuation::TransmissionFailure,
+                    error(
+                        Code::ErrorBadGateway,
+                        Reason::ReasonBadGateway,
+                        "Transmission Failure",
+                    ),
+                ),
+            ];
+            for (actuation_error, expected) in cases {
+                assert_eq!(proto::Error::from(&actuation_error), expected);
             }
         }
     }
@@ -1610,6 +1711,59 @@ mod tests {
             assert!(broker::Datapoint::try_from(&current).is_err());
             let target = proto::DataPointTarget { value: Some(value) };
             assert!(DataValue::try_from(&target).is_err());
+        }
+
+        /// Narrow VSS types are stored widened in the broker but must be sent
+        /// in the field matching the registered datatype.
+        #[test]
+        fn datapoint_uses_registered_narrow_type() {
+            use broker::DataType as Type;
+
+            let cases = [
+                (Type::Int8, DataValue::Int32(-1), ProtoValueType::Int8(-1)),
+                (Type::Int16, DataValue::Int32(-2), ProtoValueType::Int16(-2)),
+                (Type::Uint8, DataValue::Uint32(1), ProtoValueType::Uint8(1)),
+                (
+                    Type::Uint16,
+                    DataValue::Uint32(2),
+                    ProtoValueType::Uint16(2),
+                ),
+                (
+                    Type::Int8Array,
+                    DataValue::Int32Array(vec![-1]),
+                    ProtoValueType::Int8Array(proto::Int8Array { values: vec![-1] }),
+                ),
+                (
+                    Type::Int16Array,
+                    DataValue::Int32Array(vec![-2]),
+                    ProtoValueType::Int16Array(proto::Int16Array { values: vec![-2] }),
+                ),
+                (
+                    Type::Uint8Array,
+                    DataValue::Uint32Array(vec![1]),
+                    ProtoValueType::Uint8Array(proto::Uint8Array { values: vec![1] }),
+                ),
+                (
+                    Type::Uint16Array,
+                    DataValue::Uint32Array(vec![2]),
+                    ProtoValueType::Uint16Array(proto::Uint16Array { values: vec![2] }),
+                ),
+                // A wide datatype keeps the broker's own representation.
+                (Type::Int32, DataValue::Int32(-3), ProtoValueType::Int32(-3)),
+            ];
+            for (data_type, value, expected) in cases {
+                let datapoint = broker::Datapoint {
+                    ts: UNIX_EPOCH,
+                    source_ts: None,
+                    value,
+                };
+                let current = datapoint_to_proto(datapoint, Some(&data_type));
+                assert_eq!(
+                    current.value.and_then(|value| value.value_type),
+                    Some(expected),
+                    "datatype: {data_type:?}"
+                );
+            }
         }
 
         #[test]
