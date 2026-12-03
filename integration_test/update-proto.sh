@@ -49,6 +49,8 @@ python3 -m grpc_tools.protoc \
     --proto_path="$YORIITO_PROTO" \
     --mypy_out="$GEN_DIR" \
     $PROTO_FILES
+# Mark all generated directories as Python packages by adding __init__.py files
+find "$GEN_DIR" -type d -exec touch '{}/__init__.py' \;
 set +x
 
 echo "# Generated files:"
