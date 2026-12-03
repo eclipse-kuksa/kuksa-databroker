@@ -117,6 +117,11 @@ def register_actuator(connected_provider, path):
     # Claim actuation authority for the given actuator signal ID
     actuator_id = types_pb2.SignalID(id=signal_id)
     connected_provider.send_provide_actuation([actuator_id])
+    # Wait for the broker to acknowledge the claim before proceeding: a
+    # SetTarget sent before registration completes can race it and fail
+    # with a 503 (no provider claims the actuator yet).
+    response = connected_provider.received_provide_actuation_response(actuator_id)
+    assert response is not None, f"Did not receive ProvideActuationResponse for actuator: {path}"
 
 # --- BACKGROUND SETUP FOR ACTIVE SUBSCRIPTIONS ---
 

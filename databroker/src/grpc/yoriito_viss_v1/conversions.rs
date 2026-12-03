@@ -18,8 +18,6 @@ use databroker_proto::yoriito::viss::v1::{
     Int64Array, StringArray, Uint32Array, Uint64Array,
 };
 
-use chrono;
-
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::debug;
@@ -52,20 +50,60 @@ impl TryFrom<&proto::DataPointCurrent> for broker::Datapoint {
     }
 }
 
-impl From<broker::Datapoint> for proto::DataPointCurrent {
-    fn from(from: broker::Datapoint) -> Self {
-        proto::DataPointCurrent {
-            stored_timestamp: system_time_to_i64(from.ts),
-            produced_timestamp: from.source_ts.map(system_time_to_i64),
-            // TODO: These should be derived from registered actuation/signal providers in broker.rs
-            is_available_sensor: None,
-            is_available_actuator: None,
-            value: match from.value {
-                broker::DataValue::NotAvailable => None,
-                value => Some(proto::ValueType::from(value)),
-            },
-        }
+/// Converts a datapoint to its wire representation using the registered VSS
+/// datatype to pick the matching scalar/array variant.
+///
+/// The broker stores int8/int16 values as `Int32` and uint8/uint16 values as
+/// `Uint32` (and likewise for their array forms), so the datatype can't be
+/// inferred from the datapoint's [`broker::DataValue`] alone: a bare
+/// `DataValue::Int32` must become `ProtoValueType::Int8` on the wire if the
+/// signal is registered as `Int8`, otherwise a client reading the narrower
+/// field gets its default instead of the published value.
+pub(crate) fn datapoint_to_proto(
+    datapoint: broker::Datapoint,
+    data_type: Option<&broker::DataType>,
+) -> proto::DataPointCurrent {
+    proto::DataPointCurrent {
+        stored_timestamp: system_time_to_i64(datapoint.ts),
+        produced_timestamp: datapoint.source_ts.map(system_time_to_i64),
+        // TODO: These should be derived from registered actuation/signal providers in broker.rs
+        is_available_sensor: None,
+        is_available_actuator: None,
+        value: match datapoint.value {
+            broker::DataValue::NotAvailable => None,
+            value => Some(narrow_value_type(value, data_type)),
+        },
     }
+}
+
+fn narrow_value_type(
+    value: broker::DataValue,
+    data_type: Option<&broker::DataType>,
+) -> proto::ValueType {
+    use broker::DataType as Type;
+
+    let value_type = match (data_type, value) {
+        (Some(Type::Int8), broker::DataValue::Int32(v)) => Some(ProtoValueType::Int8(v)),
+        (Some(Type::Int16), broker::DataValue::Int32(v)) => Some(ProtoValueType::Int16(v)),
+        (Some(Type::Uint8), broker::DataValue::Uint32(v)) => Some(ProtoValueType::Uint8(v)),
+        (Some(Type::Uint16), broker::DataValue::Uint32(v)) => Some(ProtoValueType::Uint16(v)),
+        (Some(Type::Int8Array), broker::DataValue::Int32Array(v)) => {
+            Some(ProtoValueType::Int8Array(proto::Int8Array { values: v }))
+        }
+        (Some(Type::Int16Array), broker::DataValue::Int32Array(v)) => {
+            Some(ProtoValueType::Int16Array(proto::Int16Array { values: v }))
+        }
+        (Some(Type::Uint8Array), broker::DataValue::Uint32Array(v)) => {
+            Some(ProtoValueType::Uint8Array(proto::Uint8Array { values: v }))
+        }
+        (Some(Type::Uint16Array), broker::DataValue::Uint32Array(v)) => {
+            Some(ProtoValueType::Uint16Array(proto::Uint16Array {
+                values: v,
+            }))
+        }
+        (_, value) => return proto::ValueType::from(value),
+    };
+    proto::ValueType { value_type }
 }
 
 impl TryFrom<&proto::DataPointCurrent> for broker::DataValue {
@@ -102,6 +140,9 @@ impl TryFrom<&proto::DataPointTarget> for broker::DataValue {
 }
 
 impl From<broker::EntryUpdates> for proto::DataPackagesCurrent {
+    /// Converts without narrowing scalar/array types to their registered VSS
+    /// datatype (see [`datapoint_to_proto`]); callers with access to the
+    /// broker's metadata should build `DataPackageCurrent`s directly instead.
     fn from(updates: broker::EntryUpdates) -> Self {
         proto::DataPackagesCurrent {
             data: updates
@@ -112,7 +153,7 @@ impl From<broker::EntryUpdates> for proto::DataPackagesCurrent {
                     let datapoint = notification.update.datapoint?;
                     Some(proto::DataPackageCurrent {
                         path,
-                        dp: vec![proto::DataPointCurrent::from(datapoint)],
+                        dp: vec![datapoint_to_proto(datapoint, None)],
                     })
                 })
                 .collect(),
@@ -304,30 +345,33 @@ fn transform_allowed(value: &Option<broker::DataValue>) -> Option<StringArray> {
 }
 
 fn transform_min(value: &Option<broker::DataValue>) -> Option<i32> {
-    transform_bound(value, f64::ceil)
+    transform_bound(value)
 }
 
 fn transform_max(value: &Option<broker::DataValue>) -> Option<i32> {
-    transform_bound(value, f64::floor)
+    transform_bound(value)
 }
 
-fn transform_bound(value: &Option<broker::DataValue>, round: fn(f64) -> f64) -> Option<i32> {
-    // Float-to-int `as` casts saturate at the i32 bounds; NaN has no bound.
-    let saturate_float = |v: f64| -> Option<i32> {
-        if v.is_nan() {
-            debug!("NaN used for min/max values");
+// The wire field is an optional int32: a bound that can't be represented
+// exactly is omitted rather than rounded or saturated, since a rounded or
+// saturated bound can advertise limits that reject values the broker
+// actually accepts (e.g. ceil/floor on a float range can invert min/max).
+fn transform_bound(value: &Option<broker::DataValue>) -> Option<i32> {
+    let exact_float = |v: f64| -> Option<i32> {
+        if v.is_nan() || v.fract() != 0.0 || v < i32::MIN as f64 || v > i32::MAX as f64 {
+            debug!("Min/max value cannot be represented exactly as i32, omitting bound");
             return None;
         }
-        Some(round(v) as i32)
+        Some(v as i32)
     };
 
     match value {
         Some(DataValue::Int32(v)) => Some(*v),
-        Some(DataValue::Int64(v)) => Some((*v).clamp(i32::MIN.into(), i32::MAX.into()) as i32),
-        Some(DataValue::Uint32(v)) => Some(i32::try_from(*v).unwrap_or(i32::MAX)),
-        Some(DataValue::Uint64(v)) => Some(i32::try_from(*v).unwrap_or(i32::MAX)),
-        Some(DataValue::Float(v)) => saturate_float(*v as f64),
-        Some(DataValue::Double(v)) => saturate_float(*v),
+        Some(DataValue::Int64(v)) => i32::try_from(*v).ok(),
+        Some(DataValue::Uint32(v)) => i32::try_from(*v).ok(),
+        Some(DataValue::Uint64(v)) => i32::try_from(*v).ok(),
+        Some(DataValue::Float(v)) => exact_float(*v as f64),
+        Some(DataValue::Double(v)) => exact_float(*v),
         Some(_) => {
             debug!("Wrong datatype used for min/max values");
             None
@@ -775,7 +819,7 @@ mod tests {
                 source_ts: Some(UNIX_EPOCH + Duration::from_millis(900)),
                 value: DataValue::Bool(true),
             };
-            let current = proto::DataPointCurrent::from(datapoint.clone());
+            let current = datapoint_to_proto(datapoint.clone(), None);
             assert_eq!(current.stored_timestamp, 1000);
             assert_eq!(current.produced_timestamp, Some(900));
             assert_eq!(current.is_available_sensor, None);
@@ -784,11 +828,14 @@ mod tests {
             assert_eq!(round_trip.source_ts, datapoint.source_ts);
             assert_eq!(round_trip.value, datapoint.value);
 
-            let not_available = proto::DataPointCurrent::from(broker::Datapoint {
-                ts: UNIX_EPOCH,
-                source_ts: None,
-                value: DataValue::NotAvailable,
-            });
+            let not_available = datapoint_to_proto(
+                broker::Datapoint {
+                    ts: UNIX_EPOCH,
+                    source_ts: None,
+                    value: DataValue::NotAvailable,
+                },
+                None,
+            );
             assert_eq!(not_available.value, None);
             assert_eq!(not_available.produced_timestamp, None);
         }
@@ -836,7 +883,7 @@ mod tests {
             assert_eq!(packages.data[0].path, "Vehicle.A");
             assert_eq!(
                 packages.data[0].dp,
-                vec![proto::DataPointCurrent::from(datapoint)]
+                vec![datapoint_to_proto(datapoint, None)]
             );
         }
     }
@@ -922,16 +969,16 @@ mod tests {
         }
 
         #[test]
-        fn integer_bounds_saturate() {
+        fn integer_bounds_out_of_i32_range_are_omitted() {
             let cases = [
                 (DataValue::Int32(-5), Some(-5)),
                 (DataValue::Int64(-5), Some(-5)),
-                (DataValue::Int64(i64::MAX), Some(i32::MAX)),
-                (DataValue::Int64(i64::MIN), Some(i32::MIN)),
+                (DataValue::Int64(i64::MAX), None),
+                (DataValue::Int64(i64::MIN), None),
                 (DataValue::Uint32(5), Some(5)),
-                (DataValue::Uint32(u32::MAX), Some(i32::MAX)),
+                (DataValue::Uint32(u32::MAX), None),
                 (DataValue::Uint64(5), Some(5)),
-                (DataValue::Uint64(u64::MAX), Some(i32::MAX)),
+                (DataValue::Uint64(u64::MAX), None),
                 (DataValue::String("5".to_owned()), None),
             ];
             for (value, expected) in cases {
@@ -940,12 +987,12 @@ mod tests {
         }
 
         #[test]
-        fn min_rounds_up_and_max_rounds_down() {
+        fn non_integer_float_bounds_are_omitted() {
             let cases = [
-                (DataValue::Float(0.4), Some(1), Some(0)),
-                (DataValue::Float(-0.4), Some(0), Some(-1)),
-                (DataValue::Double(0.6), Some(1), Some(0)),
-                (DataValue::Double(-0.6), Some(0), Some(-1)),
+                (DataValue::Float(0.4), None, None),
+                (DataValue::Float(-0.4), None, None),
+                (DataValue::Double(0.6), None, None),
+                (DataValue::Double(-0.6), None, None),
                 (DataValue::Double(3.0), Some(3), Some(3)),
             ];
             for (value, min, max) in cases {
@@ -954,19 +1001,15 @@ mod tests {
         }
 
         #[test]
-        fn float_bounds_saturate() {
+        fn float_bounds_out_of_i32_range_are_omitted() {
             let cases = [
-                (DataValue::Float(1e20), i32::MAX),
-                (DataValue::Float(-1e20), i32::MIN),
-                (DataValue::Double(1e20), i32::MAX),
-                (DataValue::Double(-1e20), i32::MIN),
+                DataValue::Float(1e20),
+                DataValue::Float(-1e20),
+                DataValue::Double(1e20),
+                DataValue::Double(-1e20),
             ];
-            for (value, expected) in cases {
-                assert_eq!(
-                    bounds(value.clone()),
-                    (Some(expected), Some(expected)),
-                    "{value:?}"
-                );
+            for value in cases {
+                assert_eq!(bounds(value.clone()), (None, None), "{value:?}");
             }
         }
 
