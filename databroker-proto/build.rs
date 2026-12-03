@@ -57,12 +57,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path(out_dir.join("yoriito.viss.v1_descriptor.bin"))
         .compile_protos(
             &[
+                // producer.proto is intentionally excluded: only the consumer
+                // service is implemented, and including it would make gRPC
+                // reflection advertise an unimplemented producer service.
                 "yoriito-viss/proto/yoriito/viss/v1/types/error.proto",
                 "yoriito-viss/proto/yoriito/viss/v1/types/filter.proto",
                 "yoriito-viss/proto/yoriito/viss/v1/types/value.proto",
                 "yoriito-viss/proto/yoriito/viss/v1/common.proto",
                 "yoriito-viss/proto/yoriito/viss/v1/consumer.proto",
-                "yoriito-viss/proto/yoriito/viss/v1/producer.proto",
             ],
             &["yoriito-viss/proto"],
         )
