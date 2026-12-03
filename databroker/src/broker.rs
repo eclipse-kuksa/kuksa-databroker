@@ -1746,7 +1746,8 @@ impl AuthorizedAccess<'_, '_> {
                 .iter()
                 .position(|(vss_ids, _, _)| vss_ids.contains(&vss_id))
             else {
-                let message = format!("Provider for vss_id {vss_id} not available");
+                let message =
+                    format!("No actuation provider is currently registered for vss_id {vss_id}");
                 return Err((ActuationError::ProviderNotAvailable, message));
             };
 
@@ -1756,7 +1757,8 @@ impl AuthorizedAccess<'_, '_> {
                 return Err((ActuationError::PermissionExpired, message));
             }
             if !actuation_provider.is_available() {
-                let message = format!("Provider for vss_id {vss_id} does not exist");
+                let message =
+                    format!("The actuation provider for vss_id {vss_id} is no longer connected");
                 return Err((ActuationError::ProviderNotAvailable, message));
             }
 
@@ -1800,7 +1802,9 @@ impl AuthorizedAccess<'_, '_> {
                 }
 
                 if !actuation_provider.is_available() {
-                    let message = format!("Provider for vss_id {vss_id} does not exist");
+                    let message = format!(
+                        "The actuation provider for vss_id {vss_id} is no longer connected"
+                    );
                     return Err((ActuationError::ProviderNotAvailable, message));
                 }
 
@@ -1812,7 +1816,8 @@ impl AuthorizedAccess<'_, '_> {
                     .await
             }
             None => {
-                let message = format!("Provider for vss_id {vss_id} does not exist");
+                let message =
+                    format!("No actuation provider is currently registered for vss_id {vss_id}");
                 Err((ActuationError::ProviderNotAvailable, message))
             }
         }
