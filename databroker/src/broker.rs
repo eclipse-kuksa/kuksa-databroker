@@ -1722,24 +1722,37 @@ impl AuthorizedAccess<'_, '_> {
     /// Requires read permission on every subscribed entry. Returns `Ok(false)`
     /// if no subscription with that id exists.
     pub async fn unsubscribe(&self, subscription_id: Uuid) -> Result<bool, PermissionError> {
-        let removed = {
+        // Never hold the database and subscriptions locks at the same time here:
+        // `publish_provider_error` holds subscriptions while `update_entries`
+        // waits for the database write lock, so nesting them can deadlock.
+        let Some(subscribed_ids) = self
+            .broker
+            .subscriptions
+            .read()
+            .await
+            .change_subscriptions
+            .get(&subscription_id)
+            .map(|subscription| subscription.entries.keys().copied().collect::<Vec<_>>())
+        else {
+            return Ok(false);
+        };
+        {
             let db = self.broker.database.read().await;
-            let mut subscriptions = self.broker.subscriptions.write().await;
-            let Some(subscription) = subscriptions.change_subscriptions.get(&subscription_id)
-            else {
-                return Ok(false);
-            };
-            for id in subscription.entries.keys() {
+            for id in &subscribed_ids {
                 if let Some(entry) = db.entries.get(id) {
                     self.permissions.can_read(&entry.metadata.path)?;
                 }
             }
-            // Dropping the subscription drops its sender, which ends the stream.
-            subscriptions
-                .change_subscriptions
-                .remove(&subscription_id)
-                .is_some()
-        };
+        }
+        // Dropping the subscription drops its sender, which ends the stream.
+        let removed = self
+            .broker
+            .subscriptions
+            .write()
+            .await
+            .change_subscriptions
+            .remove(&subscription_id)
+            .is_some();
 
         if removed {
             let update_filter = self
@@ -2257,13 +2270,18 @@ impl AuthorizedAccess<'_, '_> {
         &self,
         provider_uuid: Uuid,
     ) -> Result<(), Vec<(i32, UpdateError)>> {
-        let subscriptions = self.broker.subscriptions.read().await;
-        let key_set = &subscriptions
+        // Release the subscriptions lock before `update_entries` takes the
+        // database write lock, to keep the database -> subscriptions order.
+        let key_set = self
+            .broker
+            .subscriptions
+            .read()
+            .await
             .signal_provider_subscriptions
             .get(&provider_uuid)
-            .as_ref()
             .unwrap()
-            .vss_ids;
+            .vss_ids
+            .clone();
 
         let entries_updates: Vec<(i32, EntryUpdate)> = key_set
             .iter()
