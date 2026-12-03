@@ -156,9 +156,6 @@ pub mod yoriito {
             pub mod consumer {
                 tonic::include_proto!("yoriito.viss.v1.consumer");
             }
-            pub mod producer {
-                tonic::include_proto!("yoriito.viss.v1.producer");
-            }
             pub const FILE_DESCRIPTOR_SET: &[u8] =
                 tonic::include_file_descriptor_set!("yoriito.viss.v1_descriptor");
         }
