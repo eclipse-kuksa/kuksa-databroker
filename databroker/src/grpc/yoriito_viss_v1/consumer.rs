@@ -141,7 +141,7 @@ async fn subscribe_entries(
         Some(TimebasedParameter(_)) => Err(unsupported(
             "Time based filter (periodic sampling) is not yet supported",
         )),
-        Some(_) => Err(unsupported("Only time based filter is supported")),
+        Some(_) => Err(unsupported("Misc filters are not supported")),
         None => Ok(()),
     };
 
@@ -1450,7 +1450,7 @@ mod tests {
             assert_error(
                 &error,
                 ErrorCode::ErrorBadRequest,
-                "Only time based filter is supported",
+                "Misc filters are not supported",
             );
         }
     }

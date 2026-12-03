@@ -7,5 +7,6 @@ databroker-cli/thirdparty
 .venv/
 allure-results/
 .pytest_cache/
+integration_test/gen_proto/
 .DS_Store
 .vscode/
