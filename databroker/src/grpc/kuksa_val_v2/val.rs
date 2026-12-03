@@ -448,6 +448,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
             )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::permission_denied(
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => {
+                Err(tonic::Status::unauthenticated("Permission expired"))
+            }
         }
     }
 
@@ -538,6 +544,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
             )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::permission_denied(
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => {
+                Err(tonic::Status::unauthenticated("Permission expired"))
+            }
         }
     }
 

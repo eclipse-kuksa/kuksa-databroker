@@ -127,18 +127,6 @@ async fn subscribe_entries(
             .get_id_by_path(path)
             .await
             .ok_or_else(|| not_found(path))?;
-        broker.can_read(path).map_err(|error| match error {
-            crate::permissions::PermissionError::Denied => viss_error(
-                ErrorCode::ErrorForbidden,
-                ErrorReason::ReasonForbiddenRequest,
-                format!("Not authorized to read: {path}"),
-            ),
-            crate::permissions::PermissionError::Expired => viss_error(
-                ErrorCode::ErrorUnauthorized,
-                ErrorReason::ReasonInvalidToken,
-                "Permission expired",
-            ),
-        })?;
         valid_requests.insert(id, HashSet::from([broker::Field::Datapoint]));
     }
 
