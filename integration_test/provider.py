@@ -108,6 +108,7 @@ class ProviderValV2:
             for response in stream:
                 # Process responses from the server.
                 if response.HasField("provide_actuation_response"):
+                    self._response_queue.put(response)
                     print("Received ProvideActuationResponse")
                 elif response.HasField("publish_values_response"):
                     print("Received PublishValuesResponse")
@@ -174,7 +175,11 @@ class ProviderValV2:
     # --- Methods for receiving various types of request through the same stream ---
 
     def received_provide_actuation_response(self, request):
-        response = self._response_queue.get()
+        timeout = float(self.pytestconfig.getini("provider_ack_timeout"))
+        try:
+            response = self._response_queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
         if response.HasField("provide_actuation_response"):
             return response
         else:

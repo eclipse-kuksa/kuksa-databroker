@@ -416,6 +416,8 @@ impl Viss for Server {
                     broker::SubscriptionError::InvalidInput => Error::NotFoundInvalidPath,
                     broker::SubscriptionError::InternalError => Error::InternalServerError,
                     broker::SubscriptionError::InvalidBufferSize => Error::InternalServerError,
+                    broker::SubscriptionError::PermissionDenied => Error::Forbidden { msg: None },
+                    broker::SubscriptionError::PermissionExpired => Error::UnauthorizedTokenExpired,
                 },
                 ts: SystemTime::now().into(),
             }),

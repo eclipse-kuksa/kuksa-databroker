@@ -147,3 +147,17 @@ pub mod kuksa {
         }
     }
 }
+
+#[cfg(feature = "yoriito-viss")]
+pub mod yoriito {
+    pub mod viss {
+        pub mod v1 {
+            tonic::include_proto!("yoriito.viss.v1");
+            pub mod consumer {
+                tonic::include_proto!("yoriito.viss.v1.consumer");
+            }
+            pub const FILE_DESCRIPTOR_SET: &[u8] =
+                tonic::include_file_descriptor_set!("yoriito.viss.v1_descriptor");
+        }
+    }
+}
