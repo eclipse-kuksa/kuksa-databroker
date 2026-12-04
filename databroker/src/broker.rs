@@ -1809,29 +1809,6 @@ impl AuthorizedAccess<'_, '_> {
         Ok(())
     }
 
-    async fn map_actuation_changes_by_vss_id(
-        &self,
-        actuation_changes: Vec<ActuationChange>,
-    ) -> HashMap<i32, Vec<ActuationChange>> {
-        let mut actuation_changes_per_vss_id: HashMap<i32, Vec<ActuationChange>> =
-            HashMap::with_capacity(actuation_changes.len());
-        for actuation_change in actuation_changes {
-            let vss_id = actuation_change.id;
-
-            let opt_vss_ids = actuation_changes_per_vss_id.get_mut(&vss_id);
-            match opt_vss_ids {
-                Some(vss_ids) => {
-                    vss_ids.push(actuation_change.clone());
-                }
-                None => {
-                    let vec = vec![actuation_change.clone()];
-                    actuation_changes_per_vss_id.insert(vss_id, vec);
-                }
-            }
-        }
-        actuation_changes_per_vss_id
-    }
-
     pub async fn batch_actuate(
         &self,
         actuation_changes: Vec<ActuationChange>,
@@ -1845,36 +1822,46 @@ impl AuthorizedAccess<'_, '_> {
 
         let actuation_subscriptions = self.snapshot_actuation_subscriptions().await;
 
-        let actuation_changes_per_vss_id = &self
-            .map_actuation_changes_by_vss_id(actuation_changes)
-            .await;
-        for actuation_change_per_vss_id in actuation_changes_per_vss_id {
-            let vss_id = *actuation_change_per_vss_id.0;
-            let actuation_changes = actuation_change_per_vss_id.1.clone();
-
-            let opt_actuation_subscription = actuation_subscriptions
+        // Resolve and check the provider of every signal before anything is
+        // forwarded, so that a provider error aborts the whole batch, as
+        // documented for BatchActuate. Changes are grouped per provider, in
+        // request order, so that each provider receives its part of the batch
+        // as a single BatchActuateStreamRequest.
+        let mut actuation_changes_per_provider: Vec<(usize, Vec<ActuationChange>)> = Vec::new();
+        for actuation_change in actuation_changes {
+            let vss_id = actuation_change.id;
+            let Some(index) = actuation_subscriptions
                 .iter()
-                .find(|(vss_ids, _, _)| vss_ids.contains(&vss_id));
-            match opt_actuation_subscription {
-                Some((vss_ids, actuation_provider, permissions)) => {
-                    let is_expired = permissions.is_expired();
-                    if is_expired {
-                        let message = format!("Permission for vss_ids {vss_ids:?} expired");
-                        return Err((ActuationError::PermissionExpired, message));
-                    }
+                .position(|(vss_ids, _, _)| vss_ids.contains(&vss_id))
+            else {
+                let message =
+                    format!("No actuation provider is currently registered for vss_id {vss_id}");
+                return Err((ActuationError::ProviderNotAvailable, message));
+            };
 
-                    if !actuation_provider.is_available() {
-                        let message = format!("Provider for vss_id {vss_id} does not exist");
-                        return Err((ActuationError::ProviderNotAvailable, message));
-                    }
-
-                    actuation_provider.actuate(actuation_changes).await?
-                }
-                None => {
-                    let message = format!("Provider for vss_id {vss_id} not available");
-                    return Err((ActuationError::ProviderNotAvailable, message));
-                }
+            let (vss_ids, actuation_provider, permissions) = &actuation_subscriptions[index];
+            if permissions.is_expired() {
+                let message = format!("Permission for vss_ids {vss_ids:?} expired");
+                return Err((ActuationError::PermissionExpired, message));
             }
+            if !actuation_provider.is_available() {
+                let message =
+                    format!("The actuation provider for vss_id {vss_id} is no longer connected");
+                return Err((ActuationError::ProviderNotAvailable, message));
+            }
+
+            match actuation_changes_per_provider
+                .iter_mut()
+                .find(|(provider_index, _)| *provider_index == index)
+            {
+                Some((_, changes)) => changes.push(actuation_change),
+                None => actuation_changes_per_provider.push((index, vec![actuation_change])),
+            }
+        }
+
+        for (index, changes) in actuation_changes_per_provider {
+            let (_, actuation_provider, _) = &actuation_subscriptions[index];
+            actuation_provider.actuate(changes).await?;
         }
 
         Ok(())
@@ -1903,7 +1890,9 @@ impl AuthorizedAccess<'_, '_> {
                 }
 
                 if !actuation_provider.is_available() {
-                    let message = format!("Provider for vss_id {vss_id} does not exist");
+                    let message = format!(
+                        "The actuation provider for vss_id {vss_id} is no longer connected"
+                    );
                     return Err((ActuationError::ProviderNotAvailable, message));
                 }
 
@@ -1915,7 +1904,8 @@ impl AuthorizedAccess<'_, '_> {
                     .await
             }
             None => {
-                let message = format!("Provider for vss_id {vss_id} does not exist");
+                let message =
+                    format!("No actuation provider is currently registered for vss_id {vss_id}");
                 Err((ActuationError::ProviderNotAvailable, message))
             }
         }
