@@ -58,6 +58,14 @@ fn not_found(path: &str) -> proto::Error {
     )
 }
 
+fn permission_expired() -> proto::Error {
+    viss_error(
+        ErrorCode::ErrorUnauthorized,
+        ErrorReason::ReasonInvalidToken,
+        "Permission expired",
+    )
+}
+
 fn invalid_data(description: impl Into<String>) -> proto::Error {
     viss_error(
         ErrorCode::ErrorBadRequest,
@@ -128,7 +136,14 @@ async fn select_signals(
 async fn subscribe_entries(
     broker: &broker::AuthorizedAccess<'_, '_>,
     request: SubscribeCurrentRequest,
-) -> Result<(uuid::Uuid, impl Stream<Item = Option<broker::EntryUpdates>>), proto::Error> {
+) -> Result<
+    (
+        uuid::Uuid,
+        HashMap<i32, broker::DataType>,
+        impl Stream<Item = Option<broker::EntryUpdates>>,
+    ),
+    proto::Error,
+> {
     let mut filtered_paths = None;
 
     // NOTE: the broker's `interval_ms` is a throttle on change notifications
@@ -159,17 +174,24 @@ async fn subscribe_entries(
         }
     }
 
-    let valid_requests: HashMap<i32, HashSet<broker::Field>> =
+    // Datatypes are fixed once an entry is registered, so they are captured
+    // here instead of being looked up for every update.
+    let data_types: HashMap<i32, broker::DataType> =
         select_signals(broker, request.path, filtered_paths)
             .await?
             .into_iter()
-            .map(|metadata| (metadata.id, HashSet::from([broker::Field::Datapoint])))
+            .map(|metadata| (metadata.id, metadata.data_type))
             .collect();
+    let valid_requests: HashMap<i32, HashSet<broker::Field>> = data_types
+        .keys()
+        .map(|id| (*id, HashSet::from([broker::Field::Datapoint])))
+        .collect();
 
-    broker
+    let (subscription_id, stream) = broker
         .subscribe_with_id(valid_requests, None, None)
         .await
-        .map_err(|error| proto::Error::from(&error))
+        .map_err(|error| proto::Error::from(&error))?;
+    Ok((subscription_id, data_types, stream))
 }
 
 async fn get_current_data(
@@ -313,24 +335,24 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
         };
         let broker = self.authorized_access(&permissions);
 
-        let (subscription_id, broker_stream) = match subscribe_entries(&broker, message).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                // Single error frame, then the stream ends.
-                let frame = SubscribeCurrentResponse {
-                    ts: super::conversions::system_time_to_i64(SystemTime::now()),
-                    message_type: Some(MessageType::Error(proto::SubscribeError {
-                        error: Some(error),
-                    })),
-                };
-                return Ok(tonic::Response::new(Box::pin(tokio_stream::once(Ok(
-                    frame,
-                )))));
-            }
-        };
+        let (subscription_id, data_types, broker_stream) =
+            match subscribe_entries(&broker, message).await {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    // Single error frame, then the stream ends.
+                    let frame = SubscribeCurrentResponse {
+                        ts: super::conversions::system_time_to_i64(SystemTime::now()),
+                        message_type: Some(MessageType::Error(proto::SubscribeError {
+                            error: Some(error),
+                        })),
+                    };
+                    return Ok(tonic::Response::new(Box::pin(tokio_stream::once(Ok(
+                        frame,
+                    )))));
+                }
+            };
 
         let sid = subscription_id.to_string();
-        let data_broker = self.clone();
 
         let out = async_stream::stream! {
             // First frame is the Success message with subscription ID
@@ -343,7 +365,6 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
 
             for await updates in broker_stream {
                 let Some(updates) = updates else { continue };
-                let auth = data_broker.authorized_access(&permissions);
                 let mut entries = Vec::with_capacity(updates.updates.len());
                 for notification in updates.updates {
                     let (Some(path), Some(datapoint)) =
@@ -351,13 +372,10 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
                     else {
                         continue;
                     };
-                    let data_type = auth
-                        .get_metadata(notification.id)
-                        .await
-                        .map(|metadata| metadata.data_type);
+                    let data_type = data_types.get(&notification.id);
                     entries.push(proto::DataPackageCurrent {
                         path,
-                        dp: vec![conversions::datapoint_to_proto(datapoint, data_type.as_ref())],
+                        dp: vec![conversions::datapoint_to_proto(datapoint, data_type)],
                     });
                 }
                 let data = proto::DataPackagesCurrent { data: entries };
@@ -372,6 +390,17 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
                         )),
                     });
                 }
+            }
+
+            // The broker closes the subscription once the subscriber's
+            // permissions expire; tell the client why the stream ends.
+            if permissions.is_expired() {
+                yield Ok(SubscribeCurrentResponse {
+                    ts: super::conversions::system_time_to_i64(SystemTime::now()),
+                    message_type: Some(MessageType::Error(proto::SubscribeError {
+                        error: Some(permission_expired()),
+                    })),
+                });
             }
         };
 
@@ -406,11 +435,7 @@ impl proto::consumer::viss_server::Viss for broker::DataBroker {
                     ErrorReason::ReasonForbiddenRequest,
                     "Not authorized to unsubscribe",
                 )),
-                Err(crate::permissions::PermissionError::Expired) => Some(viss_error(
-                    ErrorCode::ErrorUnauthorized,
-                    ErrorReason::ReasonInvalidToken,
-                    "Permission expired",
-                )),
+                Err(crate::permissions::PermissionError::Expired) => Some(permission_expired()),
             },
         };
         let result = match error {
@@ -1126,7 +1151,7 @@ mod tests {
                 paths_get_filter(filter),
             ))
             .await
-            .expect("get_current should succeed")
+            .unwrap()
             .into_inner();
         let Some(proto::consumer::get_current_response::Result::Data(data)) = response.result
         else {
@@ -1535,6 +1560,47 @@ mod tests {
             let error = subscribe_error(&broker, subscribe_request).await;
             assert_eq!(error.number(), code, "SubscribeCurrent: {error:?}");
         }
+    }
+
+    /// A subscription closed by the broker because the subscriber's
+    /// permissions expired ends with a "Permission expired" error frame.
+    #[tokio::test]
+    async fn subscribe_reports_expired_permissions_before_closing() {
+        let broker = DataBroker::default();
+        // Expired subscriptions are removed by the housekeeping task.
+        broker.start_housekeeping_task();
+        setup_int32_signal(&broker, "Vehicle.Speed", 10).await;
+
+        let expires_in = std::time::Duration::from_millis(200);
+        let short_lived = permissions::Permissions::builder()
+            .add_read_permission(permissions::Permission::All)
+            .expires_at(SystemTime::now() + expires_in)
+            .build()
+            .unwrap();
+        let mut request = make_subscribe_request("Vehicle.Speed");
+        request.extensions_mut().insert(short_lived);
+
+        let mut stream = broker
+            .subscribe_current(request)
+            .await
+            .expect("subscribe_current should succeed")
+            .into_inner();
+        let _ = stream.next().await; // Success
+        let _ = stream.next().await; // Initial value
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
+            .await
+            .expect("stream should end promptly after expiry")
+            .expect("must receive error frame")
+            .expect("frame must be Ok");
+        match frame.message_type {
+            Some(MessageType::Error(proto::SubscribeError { error: Some(error) })) => {
+                assert_eq!(error.number(), ErrorCode::ErrorUnauthorized);
+                assert_eq!(error.reason(), ErrorReason::ReasonInvalidToken);
+            }
+            other => panic!("expected Error frame, got {other:?}"),
+        }
+        assert!(stream.next().await.is_none(), "stream must end after error");
     }
 
     /// Only the time based misc filter is supported, also inside a combo filter.

@@ -14,8 +14,6 @@
 //! VISS path selection: a request root plus an optional paths filter whose
 //! entries are relative to that root (VISS 3.1 §7.1).
 
-use std::collections::HashSet;
-
 use crate::broker::{AuthorizedAccess, Metadata};
 use crate::glob::Matcher;
 
@@ -59,30 +57,33 @@ pub async fn resolve(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    // Each entry is stored once, under the first pattern matching it; `matched`
+    // tracks patterns whose entries were all claimed by an earlier pattern.
     let mut matches: Vec<Vec<Metadata>> = vec![Vec::new(); matchers.len()];
+    let mut matched = vec![false; matchers.len()];
     broker
         .for_each_entry(|entry| {
             let metadata = entry.metadata();
-            for (matcher, found) in matchers.iter().zip(matches.iter_mut()) {
+            let mut first = None;
+            for (index, matcher) in matchers.iter().enumerate() {
                 if matcher.is_match(&metadata.glob_path) {
-                    found.push(metadata.clone());
+                    matched[index] = true;
+                    first.get_or_insert(index);
                 }
+            }
+            if let Some(index) = first {
+                matches[index].push(metadata.clone());
             }
         })
         .await;
 
-    let mut seen = HashSet::new();
+    if let Some(index) = matched.iter().position(|matched| !matched) {
+        return Err(SelectionError::NotFound(patterns[index].clone()));
+    }
     let mut selected = Vec::new();
-    for (pattern, mut found) in patterns.iter().zip(matches) {
-        if found.is_empty() {
-            return Err(SelectionError::NotFound(pattern.clone()));
-        }
+    for mut found in matches {
         found.sort_by(|a, b| a.path.cmp(&b.path));
-        selected.extend(
-            found
-                .into_iter()
-                .filter(|metadata| seen.insert(metadata.id)),
-        );
+        selected.extend(found);
     }
     Ok(selected)
 }
@@ -181,6 +182,20 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(paths(&selected), vec!["Vehicle.Speed", "Vehicle.Rpm"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_assigns_overlapping_matches_to_first_pattern() {
+        let broker = DataBroker::default();
+        let access = broker.authorized_access(&permissions::ALLOW_ALL);
+        add(&access, "Vehicle.Speed").await;
+        add(&access, "Vehicle.Rpm").await;
+
+        // "Vehicle.Speed" is fully covered by "Vehicle" but is still found.
+        let selected = resolve(&access, &["Vehicle".to_owned(), "Vehicle.Speed".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(paths(&selected), vec!["Vehicle.Rpm", "Vehicle.Speed"]);
     }
 
     #[tokio::test]
