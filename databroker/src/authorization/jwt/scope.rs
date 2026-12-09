@@ -1,15 +1,15 @@
 /********************************************************************************
-* Copyright (c) 2023 Contributors to the Eclipse Foundation
-*
-* See the NOTICE file(s) distributed with this work for additional
-* information regarding copyright ownership.
-*
-* This program and the accompanying materials are made available under the
-* terms of the Apache License 2.0 which is available at
-* http://www.apache.org/licenses/LICENSE-2.0
-*
-* SPDX-License-Identifier: Apache-2.0
-********************************************************************************/
+ * Copyright (c) 2023 Contributors to the Eclipse Foundation
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License 2.0 which is available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ********************************************************************************/
 
 #[derive(Debug)]
 pub struct Scope {
@@ -22,6 +22,8 @@ pub enum Action {
     Read,
     Actuate,
     Provide,
+    ProvideData,
+    ProvideActuation,
     Create,
 }
 
@@ -36,18 +38,20 @@ pub fn parse_whitespace_separated(scope: &str) -> Result<Vec<Scope>, Error> {
         ^
         (?P<action>([^:]*)) # match action
 
+        (?::(?P<subaction>[a-z]+))? # match optional sub action
+
         (?::
             (?P<path>
                 (
                     (
-                        [A-Z][a-zA-Z0-1]*
+                        [A-Z][a-zA-Z0-9]*
                         |
                         \*
                     )
                     (?:
                         \.
                         (
-                            [A-Z][a-zA-Z0-1]*
+                            [A-Z][a-zA-Z0-9]*
                             |
                             \*
                         )
@@ -63,14 +67,17 @@ pub fn parse_whitespace_separated(scope: &str) -> Result<Vec<Scope>, Error> {
     for scope in scope.split_whitespace() {
         let parsed_scope = match regex.captures(scope) {
             Some(captures) => {
+                let subaction = captures.name("subaction").map(|s| s.as_str());
                 let action = match captures.name("action") {
-                    Some(action) => match action.as_str() {
-                        "read" => Action::Read,
-                        "actuate" => Action::Actuate,
-                        "provide" => Action::Provide,
-                        "create" => Action::Create,
+                    Some(action) => match (action.as_str(), subaction) {
+                        ("read", None) => Action::Read,
+                        ("actuate", None) => Action::Actuate,
+                        ("provide", None) => Action::Provide,
+                        ("provide", Some("data")) => Action::ProvideData,
+                        ("provide", Some("actuation")) => Action::ProvideActuation,
+                        ("create", None) => Action::Create,
                         _ => {
-                            // Unknown action
+                            // Unknown action or sub action
                             return Err(Error::ParseError);
                         }
                     },
@@ -173,6 +180,22 @@ mod test {
     }
 
     #[test]
+    fn test_scope_read_path_with_digits() {
+        match parse_whitespace_separated("read:Vehicle.Cabin.Seat.Row2.Pos3 read:Vehicle.OBD.O2WR")
+        {
+            Ok(scopes) => {
+                assert_eq!(scopes.len(), 2);
+                assert_eq!(
+                    scopes[0].path.as_deref(),
+                    Some("Vehicle.Cabin.Seat.Row2.Pos3")
+                );
+                assert_eq!(scopes[1].path.as_deref(), Some("Vehicle.OBD.O2WR"));
+            }
+            Err(_) => panic!("digits 0-9 should be allowed in path segments"),
+        }
+    }
+
+    #[test]
     fn test_scope_actuate_no_path() {
         match parse_whitespace_separated("actuate") {
             Ok(scopes) => {
@@ -241,6 +264,54 @@ mod test {
                 assert_eq!(scope.path.as_deref().unwrap(), "Vehicle.Test");
             }
             Err(_) => todo!(),
+        }
+    }
+
+    #[test]
+    fn test_scope_provide_data_no_path() {
+        match parse_whitespace_separated("provide:data") {
+            Ok(scopes) => {
+                assert_eq!(scopes.len(), 1);
+                assert!(matches!(scopes[0].action, Action::ProvideData));
+                assert_eq!(scopes[0].path, None);
+            }
+            Err(_) => panic!("should not error"),
+        }
+    }
+
+    #[test]
+    fn test_scope_provide_actuation_vehicle_test() {
+        match parse_whitespace_separated("provide:actuation:Vehicle.Test") {
+            Ok(scopes) => {
+                assert_eq!(scopes.len(), 1);
+                let scope = &scopes[0];
+                assert!(matches!(scope.action, Action::ProvideActuation));
+                assert_eq!(scope.path.as_deref(), Some("Vehicle.Test"));
+            }
+            Err(_) => panic!("should not error"),
+        }
+    }
+
+    #[test]
+    fn test_scope_provide_sub_actions_multiple() {
+        match parse_whitespace_separated("provide:data:Vehicle.* provide:actuation:*") {
+            Ok(scopes) => {
+                assert_eq!(scopes.len(), 2);
+                assert!(matches!(scopes[0].action, Action::ProvideData));
+                assert_eq!(scopes[0].path.as_deref(), Some("Vehicle.*"));
+                assert!(matches!(scopes[1].action, Action::ProvideActuation));
+                assert_eq!(scopes[1].path.as_deref(), Some("*"));
+            }
+            Err(_) => panic!("should not error"),
+        }
+    }
+
+    #[test]
+    fn test_scope_invalid_sub_action() {
+        for scope in ["provide:foo", "read:data", "provide:data:"] {
+            if parse_whitespace_separated(scope).is_ok() {
+                panic!("{scope} should result in error");
+            }
         }
     }
 

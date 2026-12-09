@@ -1,15 +1,15 @@
 /********************************************************************************
-* Copyright (c) 2023 Contributors to the Eclipse Foundation
-*
-* See the NOTICE file(s) distributed with this work for additional
-* information regarding copyright ownership.
-*
-* This program and the accompanying materials are made available under the
-* terms of the Apache License 2.0 which is available at
-* http://www.apache.org/licenses/LICENSE-2.0
-*
-* SPDX-License-Identifier: Apache-2.0
-********************************************************************************/
+ * Copyright (c) 2023 Contributors to the Eclipse Foundation
+ *
+ * See the NOTICE file(s) distributed with this work for additional
+ * information regarding copyright ownership.
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License 2.0 which is available at
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ********************************************************************************/
 
 use std::convert::TryFrom;
 
@@ -153,6 +153,12 @@ impl TryFrom<Claims> for Permissions {
                         scope::Action::Provide => {
                             permissions.add_provide_permission(Permission::Glob(path))
                         }
+                        scope::Action::ProvideData => {
+                            permissions.add_provide_data_permission(Permission::Glob(path))
+                        }
+                        scope::Action::ProvideActuation => {
+                            permissions.add_provide_actuation_permission(Permission::Glob(path))
+                        }
                         scope::Action::Create => {
                             permissions.add_create_permission(Permission::Glob(path))
                         }
@@ -167,6 +173,12 @@ impl TryFrom<Claims> for Permissions {
                         }
                         scope::Action::Provide => {
                             permissions.add_provide_permission(Permission::All)
+                        }
+                        scope::Action::ProvideData => {
+                            permissions.add_provide_data_permission(Permission::All)
+                        }
+                        scope::Action::ProvideActuation => {
+                            permissions.add_provide_actuation_permission(Permission::All)
                         }
                         scope::Action::Create => permissions.add_create_permission(Permission::All),
                     };
