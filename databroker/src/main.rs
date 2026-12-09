@@ -413,7 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         parser = parser.arg(
             Arg::new("enable-yoriito-viss")
-                .display_order(30)
+                .display_order(33)
                 .long("enable-yoriito-viss")
                 .help("Enable Yoriito VISS service")
                 .action(ArgAction::SetTrue),
