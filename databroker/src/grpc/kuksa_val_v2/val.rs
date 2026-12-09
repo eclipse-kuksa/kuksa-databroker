@@ -25,6 +25,7 @@ use crate::{
         ReadError, RegisterSignalError, SignalProvider, SubscriptionError,
     },
     glob::Matcher,
+    grpc::check_path_length,
     permissions::Permissions,
     types::{DataValue, SignalId, TimeInterval},
 };
@@ -53,8 +54,6 @@ use tokio_stream::{
     Stream, StreamExt,
 };
 use tracing::{debug, warn};
-
-const MAX_REQUEST_PATH_LENGTH: usize = 1000;
 
 pub struct Provider {
     sender: mpsc::Sender<Result<OpenProviderStreamResponse, tonic::Status>>,
@@ -448,6 +447,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
             )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::permission_denied(
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => {
+                Err(tonic::Status::unauthenticated("Permission expired"))
+            }
         }
     }
 
@@ -538,6 +543,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
             )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::permission_denied(
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => {
+                Err(tonic::Status::unauthenticated("Permission expired"))
+            }
         }
     }
 
@@ -1317,11 +1328,9 @@ async fn get_signal(
     if let Some(signal) = signal_id.unwrap().signal {
         match signal {
             proto::signal_id::Signal::Path(path) => {
-                if path.len() > MAX_REQUEST_PATH_LENGTH {
-                    return Err(tonic::Status::invalid_argument(
-                        "The provided path is too long",
-                    ));
-                }
+                check_path_length(&path).map_err(|_| {
+                    tonic::Status::invalid_argument("The provided path is too long")
+                })?;
                 match broker.get_id_by_path(&path).await {
                     Some(id) => Ok(id),
                     None => Err(tonic::Status::not_found("Path not found")),
@@ -1664,6 +1673,29 @@ mod tests {
                 assert_eq!(status.code(), tonic::Code::NotFound)
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_value_path_too_long() {
+        let broker = DataBroker::default();
+
+        let request = proto::GetValueRequest {
+            signal_id: Some(proto::SignalId {
+                signal: Some(proto::signal_id::Signal::Path(
+                    "a".repeat(crate::grpc::MAX_REQUEST_PATH_LENGTH + 1),
+                )),
+            }),
+        };
+        let mut get_value_request = tonic::Request::new(request);
+        get_value_request
+            .extensions_mut()
+            .insert(permissions::ALLOW_ALL.clone());
+
+        let status = broker
+            .get_value(get_value_request)
+            .await
+            .expect_err("an overlong path must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]

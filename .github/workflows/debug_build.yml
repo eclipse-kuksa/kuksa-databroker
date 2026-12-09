@@ -69,6 +69,9 @@ jobs:
       - name: cargo clippy (feature viss)
         working-directory: ${{github.workspace}}
         run: cargo clippy --features viss --all-targets -- -W warnings -D warnings
+      - name: cargo clippy (feature yoriito-viss)
+        working-directory: ${{github.workspace}}
+        run: cargo clippy --features yoriito-viss --all-targets -- -W warnings -D warnings
 
 
   kuksa-lib:
@@ -197,7 +200,7 @@ jobs:
     - name: Build
       working-directory: ${{github.workspace}}
       env:
-        KUKSA_DATABROKER_FEATURES: databroker/viss,databroker/tls
+        KUKSA_DATABROKER_FEATURES: databroker/viss,databroker/tls,databroker/yoriito-viss
         KUKSA_DATABROKER_SBOM: y
       run: |
         export KUKSA_DATABROKER_PROFILE=release-with-debug
