@@ -200,7 +200,7 @@ jobs:
     - name: Build
       working-directory: ${{github.workspace}}
       env:
-        KUKSA_DATABROKER_FEATURES: databroker/viss,databroker/tls
+        KUKSA_DATABROKER_FEATURES: databroker/viss,databroker/tls,databroker/yoriito-viss
         KUKSA_DATABROKER_SBOM: y
       run: |
         export KUKSA_DATABROKER_PROFILE=release-with-debug

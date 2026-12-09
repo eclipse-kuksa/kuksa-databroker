@@ -231,7 +231,7 @@ jobs:
     - name: Build
       working-directory: ${{github.workspace}}
       env:
-        KUKSA_DATABROKER_FEATURES: databroker/viss,databroker/tls
+        KUKSA_DATABROKER_FEATURES: databroker/viss,databroker/tls,databroker/yoriito-viss
         KUKSA_DATABROKER_SBOM: y
       run: |
         ./scripts/build-databroker.sh ${{ matrix.platform.name }}
