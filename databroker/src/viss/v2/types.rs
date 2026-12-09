@@ -200,6 +200,8 @@ pub enum Filter {
     Paths(PathsFilter),
     #[serde(rename = "timebased")]
     Timebased(TimebasedFilter),
+    #[serde(rename = "curvelog")]
+    Curvelog(CurvelogFilter),
 }
 
 #[derive(Deserialize)]
@@ -218,6 +220,42 @@ pub struct StaticMetadataFilter {
 #[serde(rename_all = "camelCase")]
 pub struct TimebasedFilter {
     pub parameter: Period,
+}
+
+/// Parameters of the VISS curve logging filter.
+///
+/// `maxerr` is the largest allowed difference, in the signal's own unit, between
+/// a raw sample and the straight line through the samples that are sent.
+/// `bufsize` is the number of new samples collected before they are reduced
+/// and sent in one notification.
+///
+/// Both are strings in the VISS examples; plain JSON numbers are accepted too.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurvelogFilter {
+    pub parameter: CurvelogParameters,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurvelogParameters {
+    #[serde(deserialize_with = "de_number_or_string")]
+    pub maxerr: f64,
+    #[serde(deserialize_with = "de_number_or_string")]
+    pub bufsize: f64,
+}
+
+fn de_number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(f64),
+        String(String),
+    }
+    match NumberOrString::deserialize(d)? {
+        NumberOrString::Number(n) => Ok(n),
+        NumberOrString::String(s) => s.trim().parse::<f64>().map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Deserialize)]
@@ -270,6 +308,8 @@ pub enum Data {
     Object(DataObject),
     #[allow(dead_code)]
     Array(Vec<DataObject>),
+    /// Several datapoints for one path, e.g. the points selected by a curvelog filter.
+    Series(DataSeries),
 }
 
 #[derive(Serialize)]
@@ -277,6 +317,13 @@ pub enum Data {
 pub struct DataObject {
     pub path: Path,
     pub dp: DataPoint,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSeries {
+    pub path: Path,
+    pub dp: Vec<DataPoint>,
 }
 
 #[derive(Serialize)]

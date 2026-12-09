@@ -33,7 +33,7 @@ use crate::{
     permissions::{self, Permissions},
 };
 
-use super::{conversions, types::*};
+use super::{conversions, curvelog, types::*};
 
 #[tonic::async_trait]
 pub(crate) trait Viss: Send + Sync + 'static {
@@ -383,13 +383,38 @@ impl Viss for Server {
             None
         };
 
-        match broker.subscribe(entries, None, interval_ms).await {
+        let curvelog_params = match &request.filter {
+            Some(Filter::Curvelog(filter)) => Some(
+                curvelog::CurvelogParams::new(filter.parameter.maxerr, filter.parameter.bufsize)
+                    .map_err(|error| SubscribeErrorResponse {
+                        request_id: request_id.clone(),
+                        error,
+                        ts: SystemTime::now().into(),
+                    })?,
+            ),
+            _ => None,
+        };
+
+        // Curvelog needs every sample to keep its error bound, so give the
+        // broker channel room for bursts instead of keeping only the latest.
+        let buffer_size = curvelog_params.map(|_| curvelog::BROKER_BUFFER_SIZE);
+
+        match broker.subscribe(entries, buffer_size, interval_ms).await {
             Ok(stream) => {
                 let subscription_id = SubscriptionId::new();
 
-                let (abort_handle, abort_registration) = AbortHandle::new_pair();
+                let stream: Self::SubscribeStream = match curvelog_params {
+                    Some(params) => Box::pin(curvelog::apply_curvelog_filter(
+                        subscription_id.clone(),
+                        stream,
+                        params,
+                    )),
+                    None => Box::pin(convert_to_viss_stream(subscription_id.clone(), stream)),
+                };
 
-                // Make the stream abortable
+                // Make the outgoing stream abortable, so that unsubscribing
+                // stops it at once and nothing buffered is sent afterwards.
+                let (abort_handle, abort_registration) = AbortHandle::new_pair();
                 let stream = Abortable::new(stream, abort_registration);
 
                 // Register abort handle
@@ -397,8 +422,6 @@ impl Viss for Server {
                     subscription_id.clone(),
                     SubscriptionHandle::from(abort_handle),
                 );
-
-                let stream = convert_to_viss_stream(subscription_id.clone(), stream);
 
                 Ok((
                     SubscribeSuccessResponse {
