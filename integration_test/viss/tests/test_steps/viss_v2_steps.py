@@ -12,6 +12,11 @@
 # * SPDX-License-Identifier: Apache-2.0
 # ********************************************************************************/
 
+import bisect
+import csv
+import os
+import time
+from datetime import datetime
 import logging
 import requests
 import pytest
@@ -731,3 +736,126 @@ def validate_successful_set_response_for_path(connected_clients, request_id,path
     assert path == response['path'], f"Response should be for {path}, but is for {response['path']}"
 
     logger.debug(f"Received valid response: {response}")
+
+# ---------------------------------------------------------------------------
+# Curvelog CSV replay steps
+# ---------------------------------------------------------------------------
+
+def _datapoints(messages):
+    """Flatten stored subscription notifications into (ts, value) pairs.
+
+    A curvelog notification carries a list of datapoints in "dp"; an
+    unfiltered one carries a single datapoint.
+    """
+    points = []
+    for envelope in messages:
+        data = envelope["body"].get("data")
+        if not data:
+            continue
+        dps = data["dp"] if isinstance(data["dp"], list) else [data["dp"]]
+        for dp in dps:
+            if dp.get("value") is None:
+                continue  # signal had no value yet
+            ts = datetime.fromisoformat(dp["ts"].replace("Z", "+00:00")).timestamp()
+            points.append((ts, float(dp["value"])))
+    return points
+
+def _interpolate(points, t):
+    """Value at time t on the line through points (sorted by time)."""
+    idx = bisect.bisect_right([p[0] for p in points], t)
+    if idx == 0:
+        return points[0][1]
+    if idx == len(points):
+        return points[-1][1]
+    (t0, v0), (t1, v1) = points[idx - 1], points[idx]
+    return v0 if t1 <= t0 else v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+@when(parsers.parse('I also subscribe to "{path}" without a filter'), target_fixture="raw_subscription_id")
+def subscribe_unfiltered(connected_clients, request_id, path):
+    request = {"action": "subscribe", "path": path, "requestId": request_id.new()}
+    connected_clients.send(request_id, request)
+    return connected_clients.find_subscription_id_by_request_id(request_id)
+
+@when(parsers.parse('I feed "{path}" from CSV "{filename}"'), target_fixture="raw_input_count")
+def feed_signal_from_csv(connected_provider, path, filename):
+    # CSVs live in integration_test/viss/data/ (format: field,signal,value,delay).
+    csv_path = os.path.join(os.path.dirname(__file__), "..", "..", "data", filename)
+    if not os.path.exists(csv_path):
+        pytest.skip(f"CSV not found at {csv_path}")
+
+    # Resolve the signal ID; PublishValuesRequest addresses signals by ID.
+    metadata_map = connected_provider.list_metadata(root_branch=path)
+    signal_id = None
+    for mid, meta in (metadata_map or {}).items():
+        if getattr(meta, "path", None) == path:
+            signal_id = mid
+            break
+    if signal_id is None:
+        pytest.skip(f"Signal '{path}' not found in broker metadata")
+
+    from gen_proto.kuksa.val.v2 import types_pb2
+
+    # Sensor values are published by a provider, which must claim the signal first.
+    connected_provider.send_provide_signal(
+        signals_sample_intervals={signal_id: types_pb2.SampleInterval(interval_ms=10)}
+    )
+    time.sleep(0.2)
+
+    count = 0
+    with open(csv_path, newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("field") == "current" and row.get("signal") == path:
+                value = types_pb2.Value(float=float(row["value"]))
+                count += 1
+                connected_provider.send_publish_values(
+                    request_id=count,
+                    data_points={signal_id: types_pb2.Datapoint(value=value)},
+                )
+                time.sleep(0.01)
+    time.sleep(0.5)  # let the last notifications arrive
+    assert count > 0, f"No '{path}' rows found in {filename}"
+    return count
+
+_curvelog_fmd_count: dict[int, int] = {}
+
+@then("the curvelog output count should be at least 50 percent fewer than the raw input count")
+def assert_curvelog_reduction_and_store(connected_clients, subscription_id, raw_input_count):
+    connected_clients.trigger_reading_websocket()
+    output_count = len(_datapoints(connected_clients.find_messages(subscription_id=subscription_id)))
+    # Keyed by dataset size so the "more than" step can compare against this run.
+    _curvelog_fmd_count[raw_input_count] = output_count
+    assert 0 < output_count < raw_input_count * 0.5, (
+        f"Expected curvelog output < 50% of {raw_input_count} raw points, got {output_count}"
+    )
+
+@then(parsers.parse("the curvelog output count should be more than with maxerr {baseline_maxerr}"))
+def assert_curvelog_tighter_retains_more(connected_clients, subscription_id, raw_input_count, baseline_maxerr):
+    """A tighter maxerr must keep more points than the FMD threshold run."""
+    connected_clients.trigger_reading_websocket()
+    output_count = len(_datapoints(connected_clients.find_messages(subscription_id=subscription_id)))
+    baseline = _curvelog_fmd_count.get(raw_input_count)
+    if baseline is not None:
+        assert output_count > baseline, (
+            f"maxerr tighter than {baseline_maxerr} should keep more than {baseline} points, got {output_count}"
+        )
+    else:
+        # The FMD scenario did not run first; fall back to a loose sanity check.
+        assert output_count > max(1, raw_input_count * 0.01), (
+            f"Tight maxerr kept only {output_count} of {raw_input_count} points"
+        )
+
+@then(parsers.parse("every raw sample should be within {maxerr:f} of the curvelog output"))
+def assert_curvelog_error_bound(connected_clients, subscription_id, raw_subscription_id, maxerr):
+    """Rebuild the signal from the curvelog points and compare it with an unfiltered subscription."""
+    connected_clients.trigger_reading_websocket()
+    sent = sorted(_datapoints(connected_clients.find_messages(subscription_id=subscription_id)))
+    raw = _datapoints(connected_clients.find_messages(subscription_id=raw_subscription_id))
+    assert sent and raw, f"Missing notifications: {len(sent)} curvelog, {len(raw)} raw"
+    # Compare only inside the span the curvelog subscription has covered so far.
+    raw = [p for p in raw if sent[0][0] <= p[0] <= sent[-1][0]]
+    worst = max(raw, key=lambda p: abs(p[1] - _interpolate(sent, p[0])))
+    error = abs(worst[1] - _interpolate(sent, worst[0]))
+    assert error <= maxerr + 1e-6, (
+        f"Raw sample {worst} is {error:.3f} from the curvelog line (maxerr {maxerr}); "
+        f"{len(sent)} curvelog points, {len(raw)} raw points compared"
+    )

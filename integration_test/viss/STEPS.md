@@ -54,6 +54,14 @@ Subscribes to the given VSS path.
 
   _maxerr value_ and _bufsize value_: numberic values as specified in VISSv2
 
+> When I also subscribe to "_VSS Path_" without a filter
+
+Opens a second, unfiltered subscription, used as the reference when checking curvelog output.
+
+> When I feed "_VSS Path_" from CSV "_file name_"
+
+Publishes the rows of `data/`_file name_ for _VSS Path_ through the gRPC provider, about 100 per second.
+
 > When I send an unsubscribe request
 
 Unsubscribe to no longer receive VSS data point updates.
@@ -224,3 +232,15 @@ Validate the server response to contain expected historical data points.
 > Then the response should include data from at least two different paths
 
 Validate the server response to contain different vehicle signals.
+
+> Then the curvelog output count should be at least 50 percent fewer than the raw input count
+
+Counts the datapoints in the curvelog notifications and compares them with the number of rows fed.
+
+> Then the curvelog output count should be more than with maxerr _maxerr value_
+
+The tighter filter must keep more datapoints than the earlier run on the same data.
+
+> Then every raw sample should be within _maxerr value_ of the curvelog output
+
+Rebuilds the signal by joining the curvelog datapoints with straight lines and checks every sample from the unfiltered subscription against it.
