@@ -96,5 +96,8 @@ jobs:
           artifacts_release_process: "https://github.com/${{ github.repository }}/blob/main/.github/workflows/create_draft_release.yml"
 
       - name: Upload quality manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}  
         run: |
           gh release upload ${{ github.ref_name }} ${{ steps.collect_quality_artifacts.outputs.manifest_file }}
