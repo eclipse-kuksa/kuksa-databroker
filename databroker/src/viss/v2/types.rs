@@ -626,3 +626,40 @@ impl Default for SubscriptionId {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn curvelog_parameters(parameter: &str) -> serde_json::Result<(f64, f64)> {
+        let request: SubscribeRequest = serde_json::from_str(&format!(
+            r#"{{"action": "subscribe", "path": "Vehicle.Speed", "requestId": "1",
+                "filter": {{"type": "curvelog", "parameter": {parameter}}}}}"#
+        ))?;
+        match request.filter {
+            Some(Filter::Curvelog(filter)) => {
+                Ok((filter.parameter.maxerr, filter.parameter.bufsize))
+            }
+            _ => panic!("expected a curvelog filter"),
+        }
+    }
+
+    #[test]
+    fn curvelog_parameters_accept_strings() {
+        let parsed = curvelog_parameters(r#"{"maxerr": "0.5", "bufsize": " 100 "}"#);
+        assert_eq!(parsed.unwrap(), (0.5, 100.0));
+    }
+
+    #[test]
+    fn curvelog_parameters_accept_numbers() {
+        let parsed = curvelog_parameters(r#"{"maxerr": 3.8, "bufsize": 50}"#);
+        assert_eq!(parsed.unwrap(), (3.8, 50.0));
+    }
+
+    #[test]
+    fn curvelog_parameters_reject_non_numbers() {
+        assert!(curvelog_parameters(r#"{"maxerr": "small", "bufsize": "100"}"#).is_err());
+        assert!(curvelog_parameters(r#"{"maxerr": "0.5", "bufsize": true}"#).is_err());
+        assert!(curvelog_parameters(r#"{"maxerr": "0.5"}"#).is_err());
+    }
+}

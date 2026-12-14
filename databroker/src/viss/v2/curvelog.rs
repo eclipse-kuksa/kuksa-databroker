@@ -498,6 +498,47 @@ mod tests {
         );
     }
 
+    fn sample(time: f64, value: f64) -> Sample<()> {
+        Sample {
+            time,
+            value,
+            item: None,
+        }
+    }
+
+    #[test]
+    fn rdp_keeps_nothing_of_nothing() {
+        assert!(rdp_keep::<()>(&[], 1.0).is_empty());
+    }
+
+    #[test]
+    fn vertical_error_without_time_span_uses_nearer_end() {
+        let (a, b) = (sample(1.0, 0.0), sample(1.0, 10.0));
+        assert_eq!(vertical_error(&a, &b, &sample(1.0, 3.0)), 3.0);
+        assert_eq!(vertical_error(&a, &b, &sample(1.0, 8.0)), 2.0);
+    }
+
+    #[test]
+    fn numeric_values_are_converted() {
+        assert_eq!(numeric(&DataValue::Int32(-3)), Some(-3.0));
+        assert_eq!(numeric(&DataValue::Int64(-4)), Some(-4.0));
+        assert_eq!(numeric(&DataValue::Uint32(5)), Some(5.0));
+        assert_eq!(numeric(&DataValue::Uint64(6)), Some(6.0));
+        assert_eq!(numeric(&DataValue::Float(1.5)), Some(1.5));
+        assert_eq!(numeric(&DataValue::Double(2.5)), Some(2.5));
+        assert_eq!(numeric(&DataValue::Double(f64::NAN)), None);
+        assert_eq!(numeric(&DataValue::Float(f32::INFINITY)), None);
+        assert_eq!(numeric(&DataValue::Bool(true)), None);
+        assert_eq!(numeric(&DataValue::String("1".to_owned())), None);
+    }
+
+    #[test]
+    fn seconds_has_millisecond_resolution_on_both_sides_of_the_epoch() {
+        let ms = std::time::Duration::from_micros(1_500_700);
+        assert_eq!(seconds(UNIX_EPOCH + ms), 1.5);
+        assert_eq!(seconds(UNIX_EPOCH - ms), -1.5);
+    }
+
     fn speed_update(ms: u64, value: f64) -> Option<broker::EntryUpdates> {
         Some(broker::EntryUpdates {
             updates: vec![broker::ChangeNotification {
