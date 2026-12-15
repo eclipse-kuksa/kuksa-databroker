@@ -20,6 +20,7 @@ use crate::glob;
 
 lazy_static! {
     pub static ref ALLOW_ALL: Permissions = Permissions {
+        subject: None,
         expires_at: None,
         read: PathMatcher::Everything,
         actuate: PathMatcher::Everything,
@@ -28,6 +29,7 @@ lazy_static! {
         create: PathMatcher::Everything,
     };
     pub static ref ALLOW_NONE: Permissions = Permissions {
+        subject: None,
         expires_at: None,
         read: PathMatcher::Nothing,
         actuate: PathMatcher::Nothing,
@@ -39,6 +41,9 @@ lazy_static! {
 
 #[derive(Debug, Clone)]
 pub struct Permissions {
+    /// Identity the permissions were granted to (the JWT `sub` claim), or
+    /// `None` when authorization is disabled.
+    subject: Option<String>,
     expires_at: Option<SystemTime>,
     read: PathMatcher,
     actuate: PathMatcher,
@@ -48,6 +53,7 @@ pub struct Permissions {
 }
 
 pub struct PermissionBuilder {
+    subject: Option<String>,
     expiration: Option<SystemTime>,
     read: PathMatchBuilder,
     actuate: PathMatchBuilder,
@@ -96,6 +102,7 @@ impl Default for PermissionBuilder {
 impl PermissionBuilder {
     pub fn new() -> Self {
         Self {
+            subject: None,
             expiration: None,
             read: PathMatchBuilder::Nothing,
             actuate: PathMatchBuilder::Nothing,
@@ -103,6 +110,11 @@ impl PermissionBuilder {
             provide_actuation: PathMatchBuilder::Nothing,
             create: PathMatchBuilder::Nothing,
         }
+    }
+
+    pub fn subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
     }
 
     pub fn expires_at(mut self, expiration: SystemTime) -> Self {
@@ -175,6 +187,7 @@ impl PermissionBuilder {
 
     pub fn build(self) -> Result<Permissions, PermissionsBuildError> {
         Ok(Permissions {
+            subject: self.subject,
             expires_at: self.expiration,
             read: self.read.build()?,
             actuate: self.actuate.build()?,
@@ -188,6 +201,10 @@ impl PermissionBuilder {
 impl Permissions {
     pub fn builder() -> PermissionBuilder {
         PermissionBuilder::new()
+    }
+
+    pub fn subject(&self) -> Option<&str> {
+        self.subject.as_deref()
     }
 
     pub fn can_read(&self, path: &str) -> Result<(), PermissionError> {

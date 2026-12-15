@@ -1719,40 +1719,31 @@ impl AuthorizedAccess<'_, '_> {
 
     /// Ends the change subscription with the given id, closing its stream.
     ///
-    /// Requires read permission on every subscribed entry. Returns `Ok(false)`
-    /// if no subscription with that id exists.
+    /// Only the subscription's owner may end it: the caller's subject (JWT
+    /// `sub`) must match the subject of the permissions the subscription was
+    /// created with. With authorization disabled no subject exists, so any
+    /// caller matches. Returns `Ok(false)` if no subscription with that id
+    /// exists or it belongs to someone else, so ids of other subscribers
+    /// cannot be probed.
     pub async fn unsubscribe(&self, subscription_id: Uuid) -> Result<bool, PermissionError> {
-        // Never hold the database and subscriptions locks at the same time here:
-        // `publish_provider_error` holds subscriptions while `update_entries`
-        // waits for the database write lock, so nesting them can deadlock.
-        let Some(subscribed_ids) = self
-            .broker
-            .subscriptions
-            .read()
-            .await
-            .change_subscriptions
-            .get(&subscription_id)
-            .map(|subscription| subscription.entries.keys().copied().collect::<Vec<_>>())
-        else {
-            return Ok(false);
-        };
-        {
-            let db = self.broker.database.read().await;
-            for id in &subscribed_ids {
-                if let Some(entry) = db.entries.get(id) {
-                    self.permissions.can_read(&entry.metadata.path)?;
-                }
-            }
+        if self.permissions.is_expired() {
+            return Err(PermissionError::Expired);
         }
         // Dropping the subscription drops its sender, which ends the stream.
-        let removed = self
-            .broker
-            .subscriptions
-            .write()
-            .await
-            .change_subscriptions
-            .remove(&subscription_id)
-            .is_some();
+        let removed = {
+            let mut subscriptions = self.broker.subscriptions.write().await;
+            match subscriptions.change_subscriptions.get(&subscription_id) {
+                Some(subscription)
+                    if subscription.permissions.subject() == self.permissions.subject() =>
+                {
+                    subscriptions
+                        .change_subscriptions
+                        .remove(&subscription_id)
+                        .is_some()
+                }
+                _ => false,
+            }
+        };
 
         if removed {
             let update_filter = self
@@ -5925,13 +5916,26 @@ pub mod tests {
             .expect("unsubscribe should succeed"));
     }
 
+    /// Only the owner (same JWT `sub`) may unsubscribe. Anyone else is told
+    /// the subscription does not exist, even with read access to its paths.
     #[tokio::test]
-    async fn test_unsubscribe_denied_keeps_subscription() {
+    async fn test_unsubscribe_by_other_subject_keeps_subscription() {
         let broker = DataBroker::default();
-        let access = broker.authorized_access(&permissions::ALLOW_ALL);
-        let id = add_unsubscribe_test_entry(&access).await;
+        let id =
+            add_unsubscribe_test_entry(&broker.authorized_access(&permissions::ALLOW_ALL)).await;
+        let owner = Permissions::builder()
+            .subject("owner")
+            .add_read_permission(permissions::Permission::All)
+            .build()
+            .unwrap();
+        let intruder = Permissions::builder()
+            .subject("intruder")
+            .add_read_permission(permissions::Permission::All)
+            .build()
+            .unwrap();
 
-        let (subscription_id, _stream) = access
+        let (subscription_id, _stream) = broker
+            .authorized_access(&owner)
             .subscribe_with_id(
                 HashMap::from([(id, HashSet::from([Field::Datapoint]))]),
                 None,
@@ -5940,19 +5944,48 @@ pub mod tests {
             .await
             .expect("subscribe should succeed");
 
-        assert!(matches!(
-            broker
-                .authorized_access(&permissions::ALLOW_NONE)
-                .unsubscribe(subscription_id)
-                .await,
-            Err(PermissionError::Denied)
-        ));
+        assert!(!broker
+            .authorized_access(&intruder)
+            .unsubscribe(subscription_id)
+            .await
+            .expect("unsubscribe should succeed"));
         assert!(broker
             .subscriptions
             .read()
             .await
             .change_subscriptions
             .contains_key(&subscription_id));
+    }
+
+    /// The owner can end its subscription even after losing read access to
+    /// the subscribed paths, e.g. with a token carrying narrower scopes.
+    #[tokio::test]
+    async fn test_unsubscribe_by_owner_without_read_permission() {
+        let broker = DataBroker::default();
+        let id =
+            add_unsubscribe_test_entry(&broker.authorized_access(&permissions::ALLOW_ALL)).await;
+        let owner = Permissions::builder()
+            .subject("owner")
+            .add_read_permission(permissions::Permission::All)
+            .build()
+            .unwrap();
+        let narrowed = Permissions::builder().subject("owner").build().unwrap();
+
+        let (subscription_id, _stream) = broker
+            .authorized_access(&owner)
+            .subscribe_with_id(
+                HashMap::from([(id, HashSet::from([Field::Datapoint]))]),
+                None,
+                None,
+            )
+            .await
+            .expect("subscribe should succeed");
+
+        assert!(broker
+            .authorized_access(&narrowed)
+            .unsubscribe(subscription_id)
+            .await
+            .expect("unsubscribe should succeed"));
     }
 
     /// `publish_provider_error` and `unsubscribe` take the subscriptions and
@@ -6021,9 +6054,7 @@ pub mod tests {
     }
 
     /// A caller without read permission must be rejected up front: otherwise
-    /// it would receive a subscription that never delivers notifications and
-    /// that it could never cancel (`unsubscribe` itself requires read
-    /// permission on every subscribed entry).
+    /// it would receive a subscription that never delivers notifications.
     #[tokio::test]
     async fn test_subscribe_denied_without_read_permission() {
         let broker = DataBroker::default();
