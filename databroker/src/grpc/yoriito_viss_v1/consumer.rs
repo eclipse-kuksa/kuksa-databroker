@@ -1688,35 +1688,77 @@ mod tests {
         let broker = DataBroker::default();
         setup_int32_signal(&broker, "Vehicle.Speed", 0).await;
 
-        let no_read = permissions::Permissions::builder().build().unwrap();
         let expired = permissions::Permissions::builder()
             .add_read_permission(permissions::Permission::All)
             .expires_at(SystemTime::now() - std::time::Duration::from_secs(1))
             .build()
             .unwrap();
-        let cases = [
-            (no_read, ErrorCode::ErrorForbidden, "Not authorized"),
-            (expired, ErrorCode::ErrorUnauthorized, "Permission expired"),
-        ];
 
-        for (permissions, code, description) in cases {
-            let subscription_id = subscribe_id(&broker, "Vehicle.Speed").await;
-            let mut request = tonic::Request::new(proto::UnsubscribeRequest { subscription_id });
-            request.extensions_mut().insert(permissions);
+        let subscription_id = subscribe_id(&broker, "Vehicle.Speed").await;
+        let mut request = tonic::Request::new(proto::UnsubscribeRequest { subscription_id });
+        request.extensions_mut().insert(expired);
 
-            let response = broker
-                .unsubscribe(request)
-                .await
-                .expect("unsubscribe must not return a gRPC error")
-                .into_inner();
+        let response = broker
+            .unsubscribe(request)
+            .await
+            .expect("unsubscribe must not return a gRPC error")
+            .into_inner();
 
-            match response.result {
-                Some(proto::unsubscribe_response::Result::Error(error)) => {
-                    assert_error(&error, code, description)
-                }
-                other => panic!("expected Error result, got {other:?}"),
+        match response.result {
+            Some(proto::unsubscribe_response::Result::Error(error)) => {
+                assert_error(&error, ErrorCode::ErrorUnauthorized, "Permission expired")
             }
+            other => panic!("expected Error result, got {other:?}"),
         }
+    }
+
+    /// A caller other than the subscription's owner is told the subscription
+    /// does not exist, even if it can read every subscribed path, and the
+    /// subscription stays in place.
+    #[tokio::test]
+    async fn unsubscribe_by_other_subject_returns_not_found() {
+        let broker = DataBroker::default();
+        setup_int32_signal(&broker, "Vehicle.Speed", 0).await;
+
+        let intruder = permissions::Permissions::builder()
+            .subject("intruder")
+            .add_read_permission(permissions::Permission::All)
+            .build()
+            .unwrap();
+
+        let subscription_id = subscribe_id(&broker, "Vehicle.Speed").await;
+        let mut request = tonic::Request::new(proto::UnsubscribeRequest {
+            subscription_id: subscription_id.clone(),
+        });
+        request.extensions_mut().insert(intruder);
+
+        let response = broker
+            .unsubscribe(request)
+            .await
+            .expect("unsubscribe must not return a gRPC error")
+            .into_inner();
+
+        match response.result {
+            Some(proto::unsubscribe_response::Result::Error(error)) => {
+                assert_error(&error, ErrorCode::ErrorNotFound, "Subscription not found")
+            }
+            other => panic!("expected Error result, got {other:?}"),
+        }
+
+        // The owner can still unsubscribe.
+        let response = broker
+            .unsubscribe(make_unsubscribe_request(&subscription_id))
+            .await
+            .expect("unsubscribe must not return a gRPC error")
+            .into_inner();
+        assert!(
+            matches!(
+                response.result,
+                Some(proto::unsubscribe_response::Result::Success(()))
+            ),
+            "expected Success result, got {:?}",
+            response.result
+        );
     }
 
     /// Unsubscribing with a malformed or unknown subscription ID returns an error.
