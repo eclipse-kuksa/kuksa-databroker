@@ -744,8 +744,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 None => return Err(tonic::Status::invalid_argument("Signal_Id not provided")),
             };
             let data_value = match actuate_request.value {
-                Some(data_value) => DataValue::from(data_value),
-                None => return Err(tonic::Status::invalid_argument("")),
+                Some(data_value) => DataValue::try_from(data_value)?,
+                None => {
+                    return Err(tonic::Status::invalid_argument(
+                        "Actuate value is missing in request",
+                    ))
+                }
             };
             let actuation_change = ActuationChange {
                 id: vss_id,
