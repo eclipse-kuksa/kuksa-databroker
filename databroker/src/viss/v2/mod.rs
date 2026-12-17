@@ -12,7 +12,7 @@
  ********************************************************************************/
 
 mod conversions;
-
+pub(crate) mod curvelog;
 pub(crate) mod server;
 pub(crate) mod types;
 
