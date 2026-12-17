@@ -584,13 +584,15 @@ impl proto::val_server::Val for broker::DataBroker {
                                             Some(proto::signal_id::Signal::Path(ref path)) => {
                                                 let id = broker.get_id_by_path(path).await
                                                     .ok_or_else(|| tonic::Status::not_found(format!("Invalid path: {path}")))?;
+                                                let value = DataValue::try_from(value)?;
                                                 // Propagate error from actuate.
-                                                broker.actuate(&id, &DataValue::from(value))
+                                                broker.actuate(&id, &value)
                                                     .await
                                                     .map_err(|(error, code)| error.to_tonic_status(code))?;
                                             }
                                             Some(proto::signal_id::Signal::Id(ref id)) => {
-                                                broker.actuate(id, &DataValue::from(value))
+                                                let value = DataValue::try_from(value)?;
+                                                broker.actuate(id, &value)
                                                     .await
                                                     .map_err(|(error, code)| error.to_tonic_status(code))?;
                                             }
@@ -674,13 +676,15 @@ impl proto::val_server::Val for broker::DataBroker {
                         "Invalid path in signal_id provided {path}"
                     )))?;
 
-                match broker.actuate(&id, &DataValue::from(value)).await {
+                let value = DataValue::try_from(value)?;
+                match broker.actuate(&id, &value).await {
                     Ok(()) => Ok(tonic::Response::new(ActuateResponse {})),
                     Err(error) => Err(error.0.to_tonic_status(error.1)),
                 }
             }
             Some(proto::signal_id::Signal::Id(id)) => {
-                match broker.actuate(id, &DataValue::from(value)).await {
+                let value = DataValue::try_from(value)?;
+                match broker.actuate(id, &value).await {
                     Ok(()) => Ok(tonic::Response::new(ActuateResponse {})),
                     Err(error) => Err(error.0.to_tonic_status(error.1)),
                 }
@@ -744,8 +748,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 None => return Err(tonic::Status::invalid_argument("Signal_Id not provided")),
             };
             let data_value = match actuate_request.value {
-                Some(data_value) => DataValue::from(data_value),
-                None => return Err(tonic::Status::invalid_argument("")),
+                Some(data_value) => DataValue::try_from(data_value)?,
+                None => {
+                    return Err(tonic::Status::invalid_argument(
+                        "Actuate value is missing in request",
+                    ))
+                }
             };
             let actuation_change = ActuationChange {
                 id: vss_id,
