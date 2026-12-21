@@ -49,7 +49,6 @@ pub struct Decoder {
 
 #[derive(Debug, Deserialize)]
 pub struct Claims {
-    #[allow(dead_code)]
     pub sub: String, // Subject (whom token refers to)
     #[allow(dead_code)]
     pub iss: String, // Issuer
@@ -139,7 +138,7 @@ impl TryFrom<Claims> for Permissions {
             scope::Error::ParseError => Error::ClaimsError,
         })?;
 
-        let mut permissions = Permissions::builder();
+        let mut permissions = Permissions::builder().subject(claims.sub);
         for scope in scopes {
             match scope.path {
                 Some(path) => {
@@ -309,5 +308,21 @@ AEiqOjPq0D6X45wCzIwjILUCAwEAAQ==
             }
             Err(err) => panic!("decode should succeed but failed with:{err}"),
         }
+    }
+
+    #[test]
+    fn test_permissions_carry_subject() {
+        let claims = Claims {
+            sub: "local dev".to_owned(),
+            iss: "createToken.py".to_owned(),
+            aud: vec!["kuksa.val".to_owned()],
+            iat: 0,
+            exp: u64::MAX / 2,
+            scope: "read:Vehicle.Speed".to_owned(),
+        };
+
+        let permissions =
+            Permissions::try_from(claims).expect("claims should convert to permissions");
+        assert_eq!(permissions.subject(), Some("local dev"));
     }
 }

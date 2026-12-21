@@ -33,10 +33,9 @@ use crate::broker::ReadError;
 use crate::broker::SubscriptionError;
 use crate::broker::{AuthorizedAccess, EntryReadAccess};
 use crate::glob::Matcher;
+use crate::grpc::check_path_length;
 use crate::permissions::Permissions;
 use crate::types::{DataType, DataValue};
-
-const MAX_REQUEST_PATH_LENGTH: usize = 1000;
 
 #[tonic::async_trait]
 impl proto::val_server::Val for broker::DataBroker {
@@ -81,7 +80,7 @@ impl proto::val_server::Val for broker::DataBroker {
 
             // Fill valid_requests structure.
             for request in requested {
-                if request.path.len() > MAX_REQUEST_PATH_LENGTH {
+                if check_path_length(&request.path).is_err() {
                     errors.push(proto::DataEntryError {
                         path: request.path,
                         error: Some(proto::Error {
@@ -508,7 +507,7 @@ impl proto::val_server::Val for broker::DataBroker {
         let mut valid_requests: HashMap<String, (Matcher, HashSet<broker::Field>)> = HashMap::new();
 
         for entry in &request.entries {
-            if entry.path.len() > MAX_REQUEST_PATH_LENGTH {
+            if check_path_length(&entry.path).is_err() {
                 tonic::Status::new(
                     tonic::Code::InvalidArgument,
                     "The provided path is too long",
@@ -662,6 +661,14 @@ impl proto::val_server::Val for broker::DataBroker {
             Err(SubscriptionError::InvalidBufferSize) => Err(tonic::Status::new(
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
+            )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::new(
+                tonic::Code::PermissionDenied,
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => Err(tonic::Status::new(
+                tonic::Code::Unauthenticated,
+                "Permission expired",
             )),
         }
     }

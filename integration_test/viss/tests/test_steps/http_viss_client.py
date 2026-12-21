@@ -49,7 +49,7 @@ class HttpVISSClient:
         headers={}
         if authorization:
             logger.debug("Injecting authorization token to HTTP request")
-            headers["Authorization"] = f"Bearer {authorization["token"]}"
+            headers["Authorization"] = f"Bearer {authorization['token']}"
 
         if "get" == message['action']:
             response = requests.get(f"{baseurl}/{uripath}",timeout=timeout,headers=headers)

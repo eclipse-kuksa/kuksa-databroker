@@ -40,3 +40,4 @@ def pytest_addoption(parser):
     parser.addini('viss_grpc_base_url', 'URL to Databroker VISS gRPC endpoint (http://hostname:port)', type="string", default="localhost:55555")
     parser.addini('viss_connect_timeout', 'Connect timeout for VISS clients (float in seconds)', type="string", default="1.0")
     parser.addini('viss_message_timeout', 'Connect timeout for VISS clients (float in seconds)', type="string", default="0.5")
+    parser.addini('provider_ack_timeout', 'Timeout waiting for provider stream acknowledgements (float in seconds)', type="string", default="5.0")
