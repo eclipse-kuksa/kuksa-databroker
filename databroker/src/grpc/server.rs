@@ -26,6 +26,8 @@ use tonic::transport::{server::Connected, Server};
 use tracing::{debug, info};
 
 use databroker_proto::kuksa;
+#[cfg(feature = "yoriito-viss")]
+use databroker_proto::yoriito;
 
 use crate::{
     authorization::Authorization,
@@ -46,6 +48,7 @@ pub enum ServerTLS {
 pub enum Api {
     KuksaValV1,
     KuksaValV2,
+    YoriitoVissV1,
 }
 
 impl tonic::service::Interceptor for Authorization {
@@ -238,6 +241,12 @@ where
             .register_encoded_file_descriptor_set(kuksa::val::v2::FILE_DESCRIPTOR_SET);
     }
 
+    #[cfg(feature = "yoriito-viss")]
+    if apis.contains(&Api::YoriitoVissV1) {
+        reflection_builder = reflection_builder
+            .register_encoded_file_descriptor_set(yoriito::viss::v1::FILE_DESCRIPTOR_SET)
+    }
+
     let reflection_service = reflection_builder.build_v1()?;
     let mut router = server.add_service(reflection_service);
 
@@ -254,6 +263,16 @@ where
     if apis.contains(&Api::KuksaValV2) {
         router = router.add_optional_service(Some(
             kuksa::val::v2::val_server::ValServer::with_interceptor(
+                broker.clone(),
+                authorization.clone(),
+            ),
+        ));
+    }
+
+    #[cfg(feature = "yoriito-viss")]
+    if apis.contains(&Api::YoriitoVissV1) {
+        router = router.add_optional_service(Some(
+            yoriito::viss::v1::consumer::viss_server::VissServer::with_interceptor(
                 broker.clone(),
                 authorization.clone(),
             ),

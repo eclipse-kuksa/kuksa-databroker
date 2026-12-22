@@ -391,45 +391,48 @@ impl broker::UpdateError {
     }
 }
 
-impl From<proto::Value> for broker::DataValue {
-    fn from(value: proto::Value) -> Self {
-        match &value.typed_value {
-            Some(proto::value::TypedValue::String(value)) => {
-                broker::DataValue::String(value.to_owned())
+impl TryFrom<proto::Value> for broker::DataValue {
+    type Error = tonic::Status;
+
+    fn try_from(value: proto::Value) -> Result<Self, Self::Error> {
+        let typed_value = value.typed_value.ok_or_else(|| {
+            tonic::Status::invalid_argument("typed_value is missing in the provided Value")
+        })?;
+
+        Ok(match typed_value {
+            proto::value::TypedValue::String(value) => broker::DataValue::String(value),
+            proto::value::TypedValue::Bool(value) => broker::DataValue::Bool(value),
+            proto::value::TypedValue::Int32(value) => broker::DataValue::Int32(value),
+            proto::value::TypedValue::Int64(value) => broker::DataValue::Int64(value),
+            proto::value::TypedValue::Uint32(value) => broker::DataValue::Uint32(value),
+            proto::value::TypedValue::Uint64(value) => broker::DataValue::Uint64(value),
+            proto::value::TypedValue::Float(value) => broker::DataValue::Float(value),
+            proto::value::TypedValue::Double(value) => broker::DataValue::Double(value),
+            proto::value::TypedValue::StringArray(array) => {
+                broker::DataValue::StringArray(array.values)
             }
-            Some(proto::value::TypedValue::Bool(value)) => broker::DataValue::Bool(*value),
-            Some(proto::value::TypedValue::Int32(value)) => broker::DataValue::Int32(*value),
-            Some(proto::value::TypedValue::Int64(value)) => broker::DataValue::Int64(*value),
-            Some(proto::value::TypedValue::Uint32(value)) => broker::DataValue::Uint32(*value),
-            Some(proto::value::TypedValue::Uint64(value)) => broker::DataValue::Uint64(*value),
-            Some(proto::value::TypedValue::Float(value)) => broker::DataValue::Float(*value),
-            Some(proto::value::TypedValue::Double(value)) => broker::DataValue::Double(*value),
-            Some(proto::value::TypedValue::StringArray(array)) => {
-                broker::DataValue::StringArray(array.values.clone())
+            proto::value::TypedValue::BoolArray(array) => {
+                broker::DataValue::BoolArray(array.values)
             }
-            Some(proto::value::TypedValue::BoolArray(array)) => {
-                broker::DataValue::BoolArray(array.values.clone())
+            proto::value::TypedValue::Int32Array(array) => {
+                broker::DataValue::Int32Array(array.values)
             }
-            Some(proto::value::TypedValue::Int32Array(array)) => {
-                broker::DataValue::Int32Array(array.values.clone())
+            proto::value::TypedValue::Int64Array(array) => {
+                broker::DataValue::Int64Array(array.values)
             }
-            Some(proto::value::TypedValue::Int64Array(array)) => {
-                broker::DataValue::Int64Array(array.values.clone())
+            proto::value::TypedValue::Uint32Array(array) => {
+                broker::DataValue::Uint32Array(array.values)
             }
-            Some(proto::value::TypedValue::Uint32Array(array)) => {
-                broker::DataValue::Uint32Array(array.values.clone())
+            proto::value::TypedValue::Uint64Array(array) => {
+                broker::DataValue::Uint64Array(array.values)
             }
-            Some(proto::value::TypedValue::Uint64Array(array)) => {
-                broker::DataValue::Uint64Array(array.values.clone())
+            proto::value::TypedValue::FloatArray(array) => {
+                broker::DataValue::FloatArray(array.values)
             }
-            Some(proto::value::TypedValue::FloatArray(array)) => {
-                broker::DataValue::FloatArray(array.values.clone())
+            proto::value::TypedValue::DoubleArray(array) => {
+                broker::DataValue::DoubleArray(array.values)
             }
-            Some(proto::value::TypedValue::DoubleArray(array)) => {
-                broker::DataValue::DoubleArray(array.values.clone())
-            }
-            None => todo!(),
-        }
+        })
     }
 }
 
@@ -552,5 +555,40 @@ impl broker::RegisterSignalError {
             }
             broker::RegisterSignalError::TransmissionFailure => tonic::Status::data_loss(message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::Code;
+
+    #[test]
+    fn test_try_from_value_missing_typed_value_returns_invalid_argument() {
+        // Create an invalid gRPC Value with no typed_value (None)
+        let invalid_proto_value = databroker_proto::kuksa::val::v2::Value { typed_value: None };
+
+        // Try converting it into the internal DataValue type
+        let conversion_result = DataValue::try_from(invalid_proto_value);
+
+        // Verify that the conversion fails instead of panicking
+        assert!(
+            conversion_result.is_err(),
+            "The conversion should have returned an Err instead of causing a panic."
+        );
+
+        // Assert that the returned gRPC status has the correct Code (InvalidArgument)
+        let status = conversion_result.unwrap_err();
+        assert_eq!(
+            status.code(),
+            Code::InvalidArgument,
+            "The expected gRPC error code is InvalidArgument."
+        );
+
+        // Assert that the error message is descriptive and helpful
+        assert!(
+            status.message().contains("typed_value is missing"),
+            "The error message should indicate that typed_value is missing."
+        );
     }
 }

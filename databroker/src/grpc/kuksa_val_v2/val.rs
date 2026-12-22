@@ -25,6 +25,7 @@ use crate::{
         ReadError, RegisterSignalError, SignalProvider, SubscriptionError,
     },
     glob::Matcher,
+    grpc::check_path_length,
     permissions::Permissions,
     types::{DataValue, SignalId, TimeInterval},
 };
@@ -53,8 +54,6 @@ use tokio_stream::{
     Stream, StreamExt,
 };
 use tracing::{debug, warn};
-
-const MAX_REQUEST_PATH_LENGTH: usize = 1000;
 
 pub struct Provider {
     sender: mpsc::Sender<Result<OpenProviderStreamResponse, tonic::Status>>,
@@ -448,6 +447,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
             )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::permission_denied(
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => {
+                Err(tonic::Status::unauthenticated("Permission expired"))
+            }
         }
     }
 
@@ -538,6 +543,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 tonic::Code::InvalidArgument,
                 "Subscription buffer_size max allowed value is 1000",
             )),
+            Err(SubscriptionError::PermissionDenied) => Err(tonic::Status::permission_denied(
+                "Permission denied for some entries",
+            )),
+            Err(SubscriptionError::PermissionExpired) => {
+                Err(tonic::Status::unauthenticated("Permission expired"))
+            }
         }
     }
 
@@ -584,13 +595,15 @@ impl proto::val_server::Val for broker::DataBroker {
                                             Some(proto::signal_id::Signal::Path(ref path)) => {
                                                 let id = broker.get_id_by_path(path).await
                                                     .ok_or_else(|| tonic::Status::not_found(format!("Invalid path: {path}")))?;
+                                                let value = DataValue::try_from(value)?;
                                                 // Propagate error from actuate.
-                                                broker.actuate(&id, &DataValue::from(value))
+                                                broker.actuate(&id, &value)
                                                     .await
                                                     .map_err(|(error, code)| error.to_tonic_status(code))?;
                                             }
                                             Some(proto::signal_id::Signal::Id(ref id)) => {
-                                                broker.actuate(id, &DataValue::from(value))
+                                                let value = DataValue::try_from(value)?;
+                                                broker.actuate(id, &value)
                                                     .await
                                                     .map_err(|(error, code)| error.to_tonic_status(code))?;
                                             }
@@ -674,13 +687,15 @@ impl proto::val_server::Val for broker::DataBroker {
                         "Invalid path in signal_id provided {path}"
                     )))?;
 
-                match broker.actuate(&id, &DataValue::from(value)).await {
+                let value = DataValue::try_from(value)?;
+                match broker.actuate(&id, &value).await {
                     Ok(()) => Ok(tonic::Response::new(ActuateResponse {})),
                     Err(error) => Err(error.0.to_tonic_status(error.1)),
                 }
             }
             Some(proto::signal_id::Signal::Id(id)) => {
-                match broker.actuate(id, &DataValue::from(value)).await {
+                let value = DataValue::try_from(value)?;
+                match broker.actuate(id, &value).await {
                     Ok(()) => Ok(tonic::Response::new(ActuateResponse {})),
                     Err(error) => Err(error.0.to_tonic_status(error.1)),
                 }
@@ -744,8 +759,12 @@ impl proto::val_server::Val for broker::DataBroker {
                 None => return Err(tonic::Status::invalid_argument("Signal_Id not provided")),
             };
             let data_value = match actuate_request.value {
-                Some(data_value) => DataValue::from(data_value),
-                None => return Err(tonic::Status::invalid_argument("")),
+                Some(data_value) => DataValue::try_from(data_value)?,
+                None => {
+                    return Err(tonic::Status::invalid_argument(
+                        "Actuate value is missing in request",
+                    ))
+                }
             };
             let actuation_change = ActuationChange {
                 id: vss_id,
@@ -1317,11 +1336,9 @@ async fn get_signal(
     if let Some(signal) = signal_id.unwrap().signal {
         match signal {
             proto::signal_id::Signal::Path(path) => {
-                if path.len() > MAX_REQUEST_PATH_LENGTH {
-                    return Err(tonic::Status::invalid_argument(
-                        "The provided path is too long",
-                    ));
-                }
+                check_path_length(&path).map_err(|_| {
+                    tonic::Status::invalid_argument("The provided path is too long")
+                })?;
                 match broker.get_id_by_path(&path).await {
                     Some(id) => Ok(id),
                     None => Err(tonic::Status::not_found("Path not found")),
@@ -1666,6 +1683,29 @@ mod tests {
                 assert_eq!(status.code(), tonic::Code::NotFound)
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_value_path_too_long() {
+        let broker = DataBroker::default();
+
+        let request = proto::GetValueRequest {
+            signal_id: Some(proto::SignalId {
+                signal: Some(proto::signal_id::Signal::Path(
+                    "a".repeat(crate::grpc::MAX_REQUEST_PATH_LENGTH + 1),
+                )),
+            }),
+        };
+        let mut get_value_request = tonic::Request::new(request);
+        get_value_request
+            .extensions_mut()
+            .insert(permissions::ALLOW_ALL.clone());
+
+        let status = broker
+            .get_value(get_value_request)
+            .await
+            .expect_err("an overlong path must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
