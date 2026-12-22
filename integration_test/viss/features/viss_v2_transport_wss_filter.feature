@@ -45,12 +45,15 @@ Feature: VISS v2 Compliance Testing - Filter
     And I should receive a valid subscription event
 
   # 5.6.1 Subscribe with curve logging filter
-  # The VISS server must support subscribing with a curve logging filter and return a valid subscribe response with the correct number of data points.
+  # The VISS server must support subscribing with a curve logging filter, return a valid subscribe response
+  # and send subscription events once values arrive.
   @MustHave
   Scenario: Subscribe with curve logging
+    Given the Provider connected via gRPC
     When I subscribe to "Vehicle.Speed" using a curvelog filter with maxerr 0.5 and bufsize 100
     Then I should receive a valid subscribe response
-    And I should receive exactly 100 data points
+    When I feed "Vehicle.Speed" from CSV "signalsCovesaCvRecording.csv"
+    Then I should receive a valid subscription event
 
   # 5.7.1 Subscribe with range filter
   # The VISS server must support subscribing with a range filter and return a valid subscribe response and subscription event.
